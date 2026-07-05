@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.6] - 2026-07-05
+
+### Fixed
+- **Brand-new episodes no longer fail to scrobble.** When Simkl's file recognition doesn't
+  know an episode yet (typical right after a new season airs), `/search/file` returns a
+  placeholder result (`Title='.', Year=0`). Previously the app retried the same doomed file
+  search and then skipped the file entirely. It now falls back to a title search through the
+  season resolver, which correctly identifies the right (season-split) entry — e.g.
+  *Mushoku Tensei III* for a `S03E01` file.
+
 ## [2.8.5] - 2026-06-29
 
 ### Fixed
