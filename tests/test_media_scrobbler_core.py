@@ -302,3 +302,41 @@ def test_match_confidence_skips_anime_alt_titles(scrobbler):
     # English filename, Japanese Simkl title -> anime is exempt, must not be rejected.
     assert scrobbler._match_is_confident(
         "Attack on Titan S01E01.mkv", "anime", "Shingeki no Kyojin") is True
+
+
+# --- placeholder file-search fallback -------------------------------------------
+
+def _placeholder_result():
+    # What Simkl /search/file returns for brand-new episodes its file
+    # recognition doesn't know yet (observed in the wild: Title='.', Year=0).
+    return {"show": {"title": ".", "year": 0, "ids": {"simkl": 0}}}
+
+
+def test_placeholder_file_search_falls_back_to_title_search(scrobbler, monkeypatch):
+    import simkl_mps.media_scrobbler as ms
+    monkeypatch.setattr(ms, "search_file", lambda *a, **k: _placeholder_result())
+    monkeypatch.setattr(ms, "is_internet_connected", lambda: True)
+
+    calls = []
+    scrobbler._identify_movie = lambda title: calls.append(title)
+    scrobbler.currently_tracking = "Mushoku Tensei Jobless Reincarnation (2021) S03E01"
+
+    scrobbler._identify_media_from_filepath("/media/anime/Mushoku Tensei - S03E01 - 050 - TBA.mkv")
+
+    assert calls == ["Mushoku Tensei Jobless Reincarnation (2021) S03E01"]
+    assert scrobbler.simkl_id is None  # placeholder must never be accepted/cached
+
+
+def test_placeholder_file_search_without_tracking_stores_guessit_fallback(scrobbler, monkeypatch):
+    import simkl_mps.media_scrobbler as ms
+    monkeypatch.setattr(ms, "search_file", lambda *a, **k: _placeholder_result())
+    monkeypatch.setattr(ms, "is_internet_connected", lambda: True)
+
+    stored = []
+    scrobbler._store_guessit_fallback_data = lambda *a, **k: stored.append(a)
+    scrobbler.currently_tracking = None
+
+    scrobbler._identify_media_from_filepath("/media/anime/Mushoku Tensei - S03E01 - 050 - TBA.mkv")
+
+    assert len(stored) == 1
+    assert scrobbler.simkl_id is None

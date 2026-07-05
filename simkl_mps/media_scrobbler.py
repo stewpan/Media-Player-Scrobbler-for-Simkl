@@ -1138,22 +1138,27 @@ class MediaScrobbler:
             logger.info(f"Querying Simkl API with file: '{filepath}' (attempt {retry_attempt}/{max_retries})")
             result = search_file(filepath, self.client_id)
 
-            # Check for invalid Simkl show detection (e.g., title='?' or year=0)
+            # Check for invalid/placeholder Simkl detection (e.g. Title='?', '.'
+            # or Year=0). This happens for brand-new episodes Simkl's file
+            # recognition doesn't know yet, and the response is deterministic —
+            # retrying the same file search won't help. Fall back to a title
+            # search (which goes through the season resolver) instead.
             if result:
                 media_item = result.get('show') or result.get('movie')
                 if media_item:
                     title = media_item.get('title', '')
                     year = media_item.get('year', 0)
-                    if title == '?' or year == 0:
-                        if retry_attempt <= max_retries:
-                            logger.warning(f"Invalid Simkl detection for file '{filepath}' (attempt {retry_attempt}/{max_retries}): Title='{title}', Year={year}. Retrying...")
-                            # Wait a moment before retry
-                            time.sleep(1)
-                            return self._identify_media_from_filepath(filepath, guessit_info, retry_attempt + 1)
+                    if title in ('?', '.') or not title or year == 0:
+                        logger.warning(
+                            f"Simkl file search returned a placeholder result for "
+                            f"'{os.path.basename(filepath)}' (Title='{title}', Year={year}). "
+                            f"Falling back to title search."
+                        )
+                        if self.currently_tracking:
+                            self._identify_movie(self.currently_tracking)
                         else:
-                            logger.error(f"Failed to get valid Simkl detection after {max_retries} attempts for file '{filepath}'. Skipping.")
-                            self._send_notification("Simkl Detection Failed", f" File skipped. Could not identify '{os.path.basename(filepath)}' after {max_retries} attempts.")
-                            return  # Do not track or cache invalid entries
+                            self._store_guessit_fallback_data(filepath, guessit_info, cache_key)
+                        return  # Do not track or cache placeholder entries
 
             # Guard against Simkl /search/file mapping a file to a completely
             # unrelated title (it occasionally returns the wrong show/movie).
