@@ -109,10 +109,11 @@ def test_media_scrobbler_searches_tv_first_with_episode_notation(mock_search_mov
     mock_resolve_season.assert_called_with("Game of Thrones", 1, 1, "cid", "token", media_type="anime")
     mock_search_movie.assert_not_called()
     scrobbler._process_simkl_search_result.assert_called_once_with(
-        {"show": {"title": "Game of Thrones", "ids": {"simkl": 555}}},
+        {"show": {"title": "Game of Thrones", "ids": {"simkl": 555}, "type": "anime"}},
         "Game of Thrones S01E01",
         "game of thrones s01e01",
-        "simkl_search_resolver_anime"
+        "simkl_search_resolver_anime",
+        season_hint=1, episode_hint=1,
     )
 
 
@@ -182,10 +183,11 @@ def test_media_scrobbler_searches_with_season_suffix_first(mock_resolve_season, 
     # Assert that resolve_season_entry was called with the correct parameters
     mock_resolve_season.assert_any_call("Jujutsu Kaisen", 3, 4, "cid", "token", media_type="anime")
     scrobbler._process_simkl_search_result.assert_called_once_with(
-        {"show": {"title": "Jujutsu Kaisen Season 3", "ids": {"simkl": 12345}}},
+        {"show": {"title": "Jujutsu Kaisen Season 3", "ids": {"simkl": 12345}, "type": "anime"}},
         "Jujutsu Kaisen S03E04",
         "jujutsu kaisen s03e04",
-        "simkl_search_resolver_anime"
+        "simkl_search_resolver_anime",
+        season_hint=3, episode_hint=4,
     )
 
 

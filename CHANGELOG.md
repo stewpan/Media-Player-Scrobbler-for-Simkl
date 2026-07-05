@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.7] - 2026-07-05
+
+### Fixed
+- **Title-search identifications now scrobble correctly.** Identifications going through the
+  season resolver (the fallback added in 2.8.6) came out with Simkl's endpoint type `tv` and
+  without season/episode numbers, so the scrobble payload could not be built
+  ("Unknown media type for payload: tv"). The resolver's media type (anime/show) is now
+  authoritative, `tv` is normalized to `show`, and the season/episode parsed from the
+  filename/title are used when the API result carries no episode object. Stale cache entries
+  written by 2.8.6 are repaired on load.
+
 ## [2.8.6] - 2026-07-05
 
 ### Fixed

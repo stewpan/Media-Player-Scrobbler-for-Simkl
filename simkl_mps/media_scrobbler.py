@@ -759,8 +759,17 @@ class MediaScrobbler:
         self.simkl_id = cached_info.get('simkl_id')
         self.movie_name = cached_info.get('movie_name', self.currently_tracking) # Official title
         self.media_type = cached_info.get('type') # Simkl type: 'movie', 'show', 'anime'
+        if self.media_type == 'tv':
+            self.media_type = 'show' # Normalize endpoint type stored by older versions
         self.season = cached_info.get('season')
         self.episode = cached_info.get('episode')
+        if self.media_type in ('show', 'anime'):
+            # Older cache entries (from the title-search path) may lack S/E —
+            # backfill from the filename/title parse for the current playback.
+            if self.season is None and self._season_guess_from_filename is not None:
+                self.season = self._season_guess_from_filename
+            if self.episode is None and self._episode_guess_from_filename is not None:
+                self.episode = self._episode_guess_from_filename
         if 'season_display' in cached_info:
             self.display_season = cached_info.get('season_display')
         if 'episode_display' in cached_info:
@@ -1288,8 +1297,14 @@ class MediaScrobbler:
         except Exception as e:
             logger.error(f"Error using guessit for offline fallback: {e}", exc_info=True)
 
-    def _process_simkl_search_result(self, result, original_input, cache_key, source_description):
-        """Processes a search result from Simkl (either file or title search) and updates state."""
+    def _process_simkl_search_result(self, result, original_input, cache_key, source_description,
+                                     season_hint=None, episode_hint=None):
+        """Processes a search result from Simkl (either file or title search) and updates state.
+
+        ``season_hint``/``episode_hint`` supply the S/E parsed from the filename or
+        window title, used when the API result carries no episode details (title
+        search / season resolver — only /search/file returns an 'episode' object).
+        """
         media_item = None # This will hold the 'movie' or 'show' object
         simkl_type = None # This will be 'movie', 'show', or 'anime' from Simkl
         episode_details_from_api = {}
@@ -1297,6 +1312,10 @@ class MediaScrobbler:
         if 'show' in result:
             media_item = result['show']
             simkl_type = media_item.get('type', 'show') # Could be 'anime'
+            if simkl_type == 'tv':
+                # Search items sometimes carry Simkl's endpoint type 'tv' instead
+                # of the media type; normalize so payload/rewatch logic knows it.
+                simkl_type = 'show'
             episode_details_from_api = result.get('episode', {})
         elif 'movie' in result:
             media_item = result['movie']
@@ -1346,14 +1365,19 @@ class MediaScrobbler:
         self.movie_name = media_item.get('title', self.currently_tracking) # Official title
         self.media_type = simkl_type # Simkl's type ('movie', 'show', 'anime')
 
-        # Episode/Season for shows/anime from /search/file result
+        # Episode/Season for shows/anime: prefer the /search/file episode object,
+        # fall back to the S/E parsed from the filename/title (title-search path).
         self.season = None
         self.episode = None
         if simkl_type in ['show', 'anime']:
             if 'season' in episode_details_from_api:
                 self.season = episode_details_from_api['season']
+            elif season_hint is not None:
+                self.season = season_hint
             if 'episode' in episode_details_from_api:
                 self.episode = episode_details_from_api['episode']
+            elif episode_hint is not None:
+                self.episode = episode_hint
         
         self._derive_display_season_episode()
 
@@ -1596,8 +1620,20 @@ class MediaScrobbler:
                     )
 
                 if resolved:
-                    results = {"show": resolved["raw_result"]}
-                    self._process_simkl_search_result(results, title_to_search, cache_key, f"simkl_search_resolver_{resolved['type']}")
+                    # The raw search item may carry Simkl's endpoint type ('tv')
+                    # rather than the media type — the resolver knows which
+                    # search actually matched, so its type is authoritative.
+                    raw_item = dict(resolved["raw_result"])
+                    if resolved.get("type"):
+                        raw_item["type"] = resolved["type"]
+                    results = {"show": raw_item}
+                    # Title search has no per-episode payload from the API, so
+                    # pass the S/E parsed from the title as explicit hints.
+                    self._process_simkl_search_result(
+                        results, title_to_search, cache_key,
+                        f"simkl_search_resolver_{resolved['type']}",
+                        season_hint=season_num, episode_hint=episode_num,
+                    )
                     return
                 
                 # No TV show found — fall back to movie search with original title

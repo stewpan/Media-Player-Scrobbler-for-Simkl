@@ -247,15 +247,17 @@ def test_jujutsu_kaisen_s03e04_integration_end_to_end(mock_inet, mock_get_episod
     expected_result_show = {
         "show": {
             "title": "Jujutsu Kaisen Season 3",
-            "ids": {"simkl": 3333}
+            "ids": {"simkl": 3333},
+            "type": "anime"
         }
     }
-    
+
     scrobbler._process_simkl_search_result.assert_called_once_with(
         expected_result_show,
         "Jujutsu Kaisen S03E04",
         "jujutsu kaisen s03e04",
-        "simkl_search_resolver_anime"
+        "simkl_search_resolver_anime",
+        season_hint=3, episode_hint=4,
     )
 
 
