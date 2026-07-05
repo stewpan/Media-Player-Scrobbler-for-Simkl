@@ -340,3 +340,77 @@ def test_placeholder_file_search_without_tracking_stores_guessit_fallback(scrobb
 
     assert len(stored) == 1
     assert scrobbler.simkl_id is None
+
+
+# --- resolver result processing (type + S/E propagation) ------------------------
+
+def _resolver_result(item_type):
+    # Shape produced by _identify_movie for a season-resolver match: the raw
+    # search item (whose 'type' the resolver overrides) wrapped under 'show',
+    # with NO 'episode' object (only /search/file returns one).
+    return {"show": {
+        "title": "Mushoku Tensei III: Isekai Ittara Honki Dasu",
+        "year": 2026,
+        "type": item_type,
+        "ids": {"simkl": 2832226},
+    }}
+
+
+def test_resolver_result_uses_se_hints_and_anime_type(scrobbler):
+    scrobbler.currently_tracking = "Mushoku Tensei Jobless Reincarnation (2021) S03E01"
+    scrobbler._process_simkl_search_result(
+        _resolver_result("anime"),
+        "Mushoku Tensei Jobless Reincarnation (2021) S03E01",
+        "cache-key", "simkl_search_resolver_anime",
+        season_hint=3, episode_hint=1,
+    )
+    assert scrobbler.simkl_id == 2832226
+    assert scrobbler.media_type == "anime"
+    assert (scrobbler.season, scrobbler.episode) == (3, 1)
+    # The whole point: a valid payload must now be constructible.
+    payload = scrobbler._build_add_to_history_payload(watched_at=WATCHED_AT)
+    assert payload is not None
+    # Season-specific entry ("III" = season 3) catalogs episodes under season 1.
+    assert payload["shows"][0]["seasons"][0]["number"] == 1
+    assert payload["shows"][0]["seasons"][0]["episodes"][0]["number"] == 1
+
+
+def test_search_item_endpoint_type_tv_normalized_to_show(scrobbler):
+    scrobbler.currently_tracking = "Some Show S01E02"
+    result = {"show": {"title": "Some Show", "year": 2020, "type": "tv",
+                       "ids": {"simkl": 111}}}
+    scrobbler._process_simkl_search_result(
+        result, "Some Show S01E02", "cache-key", "simkl_search_resolver_show",
+        season_hint=1, episode_hint=2,
+    )
+    assert scrobbler.media_type == "show"
+    assert (scrobbler.season, scrobbler.episode) == (1, 2)
+    assert scrobbler._build_add_to_history_payload(watched_at=WATCHED_AT) is not None
+
+
+def test_file_search_episode_object_beats_hints(scrobbler):
+    # /search/file provides an authoritative episode object; hints must not override it.
+    scrobbler.currently_tracking = "Some Show S01E02"
+    result = {"show": {"title": "Some Show", "year": 2020, "type": "show",
+                       "ids": {"simkl": 111}},
+              "episode": {"season": 4, "episode": 9}}
+    scrobbler._process_simkl_search_result(
+        result, "Some Show S01E02", "cache-key", "simkl_search_file",
+        season_hint=1, episode_hint=2,
+    )
+    assert (scrobbler.season, scrobbler.episode) == (4, 9)
+
+
+def test_cached_tv_type_normalized_and_se_backfilled(scrobbler):
+    # A stale cache entry written by 2.8.6 (type='tv', no S/E) must be repaired on load.
+    scrobbler.currently_tracking = "Mushoku Tensei Jobless Reincarnation (2021) S03E01"
+    scrobbler._season_guess_from_filename = 3
+    scrobbler._episode_guess_from_filename = 1
+    scrobbler._apply_cached_info_to_state({
+        "simkl_id": 2832226,
+        "movie_name": "Mushoku Tensei III: Isekai Ittara Honki Dasu",
+        "type": "tv",
+    })
+    assert scrobbler.media_type == "show"
+    assert (scrobbler.season, scrobbler.episode) == (3, 1)
+    assert scrobbler._build_add_to_history_payload(watched_at=WATCHED_AT) is not None
