@@ -43,6 +43,8 @@ We introduced `simkl_mps/season_resolver.py` to isolate the resolution logic fro
 3. **Episode Lookup (`locate_episode`):**
    * Fetches `/anime/episodes/{id}` (or `/tv/episodes/{id}`). Beware: `/anime/{id}/episodes` looks similar but returns the show's details, not its episodes.
    * Each anime episode carries its TVDB `season`/`episode`, which is the numbering filenames use. That maps `S02E22` to the right entry *and* to its own number there (part 2, episode 10), also when Simkl splits a season into parts.
+   * A title without a season number counts as season 1 only if the TVDB numbers agree, or if the file is named after that entry itself (`Bleach - Thousand-Year Blood War S01E05`).
+   * Results sharing a TMDB ID with a title match are the same anime (`Haikyu!!` → `Haikyu!! To the Top`).
    * If no entry contains the episode, the resolver returns `None`. A missing scrobble is better than a wrong one.
 4. **Caching (`_resolver_cache`):**
    * Keyed by `(title.lower(), season, episode, media_type)` and persisted to `season_resolver_cache.json`. Only verified results are stored. Bump `_CACHE_VERSION` when old entries must not be reused.
@@ -51,6 +53,7 @@ We introduced `simkl_mps/season_resolver.py` to isolate the resolution logic fro
    * `_build_add_to_history_payload` still overrides the season to `1` for season-specific titles, for identifications that carry the filename's numbering.
 6. **File Search Input (`simkl_api._file_search_query`):**
    * Only the filename is sent to `/search/file`. With folders in front, Simkl returns placeholders or unrelated movies for files it otherwise recognizes.
+   * `MediaScrobbler._file_result_problem` decides whether the answer can be right. It rejects movies for `SxxEyy` files, title-only matches, unrelated titles, and other versions of a show: Simkl ignores the year in the filename.
 
 ---
 

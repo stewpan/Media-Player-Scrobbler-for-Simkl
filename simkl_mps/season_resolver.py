@@ -2,6 +2,7 @@
 Season resolver for Simkl MPS: filters and ranks show/anime search results by season number,
 verifies episodes map correctly, and caches the resolved mappings.
 """
+import html
 import json
 import logging
 import os
@@ -143,10 +144,23 @@ def _candidate_titles(item: Dict[str, Any]) -> List[str]:
     """Every title Simkl lists for a search result: main, English, romaji and aliases."""
     titles = [item.get("title"), item.get("title_en"), item.get("title_romaji")]
     titles.extend(item.get("all_titles") or [])
-    return [t for t in titles if isinstance(t, str) and t.strip()]
+    return [html.unescape(t) for t in titles if isinstance(t, str) and t.strip()]
 
 
-def _is_same_show(search_title: str, item: Dict[str, Any]) -> bool:
+def _without_season(title: str, season: int) -> str:
+    """Strip season markers from a title.
+
+    A bare number is only a season marker when it is the wanted season: "Isekai Quartet 2" is
+    season 2 of "Isekai Quartet", but "Persona 5" is not season 1 of "Persona".
+    """
+    def replace(match):
+        text = match.group(0)
+        return text if text.isdigit() and int(text) != season else " "
+
+    return _SEASON_SUFFIX_RE.sub(replace, title)
+
+
+def _is_same_show(search_title: str, item: Dict[str, Any], season: int) -> bool:
     """Whether a search result is the searched show, judged on its best-matching title.
 
     Simkl's search is fuzzy ("The Bear" returns the anime "Kuma Kuma Kuma Bear"), so more
@@ -154,16 +168,17 @@ def _is_same_show(search_title: str, item: Dict[str, Any]) -> bool:
     Season markers are ignored, and a title is also tried without its subtitle
     ("Jujutsu Kaisen: The Culling Game" -> "Jujutsu Kaisen").
     """
-    wanted_variants = [title_tokens(search_title), title_tokens(_SEASON_SUFFIX_RE.sub(" ", search_title))]
+    wanted_variants = [title_tokens(search_title), title_tokens(_without_season(search_title, season))]
     if not any(wanted_variants):
         return True  # e.g. a Japanese title; nothing to compare
     for title in _candidate_titles(item):
-        for variant in (title, _SEASON_SUFFIX_RE.sub(" ", title), re.split(r":| - ", title, maxsplit=1)[0]):
+        for variant in (title, _without_season(title, season), re.split(r":| - ", title, maxsplit=1)[0]):
             tokens = title_tokens(variant)
             for wanted in wanted_variants:
                 if tokens and wanted and len(tokens & wanted) / max(len(tokens), len(wanted)) > 0.5:
                     return True
     return False
+
 
 def title_matches_season(title: str, season: int) -> bool:
     """Helper to check if a Simkl show title contains explicit indicators of the target season."""
@@ -257,6 +272,7 @@ def locate_episode(
     episode: int,
     media_type: str = "anime",
     season_in_title: bool = False,
+    trust_title: bool = True,
 ) -> Tuple[Optional[Tuple[int, int]], bool]:
     """Find a file's SxxEyy in one entry's episode list.
 
@@ -268,6 +284,8 @@ def locate_episode(
 
     A non-exact match (``exact`` False) means the number exists in the entry for this season
     but Simkl has no usable TVDB numbering for it. An exact match elsewhere should win.
+    With ``trust_title`` False, the season in the title is only a guess, and TVDB numbers that
+    put the entry in another season overrule it.
     """
     if media_type != "anime":
         for ep in episodes:
@@ -286,7 +304,7 @@ def locate_episode(
         if tvdb.get("season") == season and tvdb.get("episode") == episode and ep.get("episode") is not None:
             return (ep.get("season") if ep.get("season") is not None else 1, ep["episode"]), True
 
-    if season_in_title:
+    if season_in_title and (trust_title or not tvdb_seasons or season in tvdb_seasons):
         for ep in regular:
             if ep.get("episode") != episode:
                 continue
@@ -383,10 +401,15 @@ def resolve_season_entry(
             item.setdefault('ids', {})['simkl'] = simkl_id
             if media_type == "anime" and season > 0 and item.get('type') in ('movie', 'music video'):
                 continue
-            if not _is_same_show(search_title, item):
-                logger.debug(f"SeasonResolver: Skipping '{item.get('title')}' (ID: {simkl_id}): not '{search_title}'.")
-                continue
             unique_results.append(item)
+
+    # Drop results for other shows. An anime season can have a subtitle that hides the match
+    # ("Haikyu!!" -> "Haikyu!! To the Top"), but all seasons of a show share its TMDB ID.
+    same_show = [item for item in unique_results if _is_same_show(search_title, item, season)]
+    if media_type == "anime":
+        tmdb_ids = {item['ids'].get('tmdb') for item in same_show} - {None}
+        same_show = [item for item in unique_results if item in same_show or item['ids'].get('tmdb') in tmdb_ids]
+    unique_results = same_show
 
     # The year in a filename is the year the show started.
     if target_year and media_type == "anime":
@@ -410,6 +433,9 @@ def resolve_season_entry(
 
         # Check if title matches our targeted season explicitly
         season_in_title = title_matches_season(season_title, season)
+        # Files can also be named after the season itself: "Bleach: Thousand-Year Blood War S01"
+        trust_title = season_in_title or title_tokens(search_title) in [
+            title_tokens(html.unescape(t)) for t in (item_title, item.get('title_en') or '') if t]
         if season_in_title:
             score += 100
         else:
@@ -452,7 +478,7 @@ def resolve_season_entry(
             except (TypeError, ValueError):
                 pass
 
-        ranked_results.append((score, item, season_in_title))
+        ranked_results.append((score, item, season_in_title, trust_title))
         
     # Sort by score descending
     ranked_results.sort(key=lambda x: x[0], reverse=True)
@@ -471,13 +497,13 @@ def resolve_season_entry(
     # used once every candidate has had the chance to match exactly.
     resolved = None
     incomplete = False
-    for score, item, season_in_title in ranked_results:
+    for score, item, season_in_title, trust_title in ranked_results:
         simkl_id = item['ids']['simkl']
         episodes = get_episodes(simkl_id, client_id, access_token, media_type)
         if episodes is None:
             incomplete = True
             continue
-        found, exact = locate_episode(episodes, season, episode, media_type, season_in_title)
+        found, exact = locate_episode(episodes, season, episode, media_type, season_in_title, trust_title)
         if exact:
             resolved, incomplete = build(item, *found), False
             break

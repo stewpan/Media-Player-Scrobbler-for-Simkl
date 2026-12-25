@@ -500,6 +500,50 @@ def test_movie_result_for_episode_falls_back_to_resolver(scrobbler, online):
     assert (scrobbler.display_season, scrobbler.display_episode) == (4, 13)  # what is shown
 
 
+def test_bare_episode_filename_is_checked_against_its_folders(scrobbler):
+    result = {"type": "episode", "show": {"title": "Breaking Bad", "year": 2008, "ids": {"simkl": 11121}},
+              "episode": {"season": 1, "episode": 2}}
+    assert scrobbler._file_result_problem(result, "/tv/Breaking Bad/Season 01/S01E02 - Cat's in the Bag.mkv") is None
+    assert scrobbler._file_result_problem(result, "/tv/The Wire/Season 01/S01E02.mkv")
+
+
+def test_title_only_file_result_is_not_combined_with_filename_numbers(scrobbler, online):
+    # Regression: Simkl recognized just a title for "One Piece (1999)" and returned the 2023 series.
+    # The filename's season/episode were then added to it.
+    import simkl_mps.media_scrobbler as ms
+    online.setattr(ms, "search_file", lambda *a, **k: {
+        "type": "show", "show": {"title": "ONE PIECE", "year": 2023, "ids": {"simkl": 1482762}}})
+    online.setattr(ms, "resolve_season_entry", lambda *a, **k: _resolved(38636, 1050, "One Piece"))
+    scrobbler._start_new_media_item(
+        "One Piece (1999) S21E159", "/m/One Piece (1999) - S21E159 - 1050 - Title.mkv", "episode",
+        {"title": "One Piece", "season": 21, "episode": 159, "type": "episode"})
+    assert (scrobbler.simkl_id, scrobbler.season, scrobbler.episode) == (38636, 1, 1050)
+
+
+@pytest.mark.parametrize("filename, show, rejected", [
+    ("Sherlock (2010) - S02E01 - X.mkv", {"title": "SHErlock", "year": 2023, "ids": {"simkl": 2466805}}, True),
+    ("Sherlock.2010.S02E01.1080p.mkv", {"title": "SHErlock", "year": 2023, "ids": {"simkl": 2466805}}, True),
+    ("Avatar - The Last Airbender (2024) - S01E06.mkv",
+     {"title": "Avatar: The Last Airbender", "year": 2005, "ids": {"simkl": 4390}}, True),
+    ("Fruits Basket (2001) - S01E03.mkv", {"title": "Fruits Basket", "year": 2019, "ids": {"simkl": 1, "mal": "2"}}, True),
+    # Sources can differ by a year, later anime seasons have their own year, and no year says nothing
+    ("Persona (2018) - S01E03.mkv", {"title": "Persona", "year": 2019, "ids": {"simkl": 1}}, False),
+    ("Overlord (2015) - S04E07.mkv", {"title": "Overlord IV", "year": 2022, "ids": {"simkl": 1, "mal": "2"}}, False),
+    ("Sherlock - S02E01.mkv", {"title": "Sherlock", "year": 2010, "ids": {"simkl": 20953}}, False),
+])
+def test_file_result_from_another_year_is_another_version(scrobbler, filename, show, rejected):
+    # Regression: Simkl's file search ignores the year, so "Avatar (2005)" was scrobbled as the 2024 series.
+    result = {"type": "episode", "show": show, "episode": {"season": 1, "episode": 1}}
+    assert bool(scrobbler._file_result_problem(result, "/tv/" + filename)) is rejected
+
+
+def test_cached_match_with_another_version_is_dropped(scrobbler):
+    entry = {"simkl_id": 1398568, "movie_name": "Avatar: The Last Airbender", "type": "show", "season": 2, "episode": 6}
+    key = "avatar - the last airbender (2005) - s02e06.mkv"
+    assert not scrobbler._cached_info_fits(key, {**entry, "year": 2024})
+    assert scrobbler._cached_info_fits(key, {**entry, "year": 2005})
+
+
 def test_unresolvable_episode_is_not_identified(scrobbler, online):
     import simkl_mps.media_scrobbler as ms
     online.setattr(ms, "search_file", lambda *a, **k: RE_MOVIE)

@@ -453,3 +453,48 @@ def test_cache_from_older_versions_is_ignored():
     }), encoding="utf-8")
     season_resolver._load_cache_from_disk()
     assert _resolver_cache == {}
+
+
+@patch("simkl_mps.season_resolver.query_simkl_search")
+@patch("simkl_mps.season_resolver.get_episodes")
+def test_season_with_its_own_subtitle_is_linked_by_tmdb_id(mock_episodes, mock_search):
+    mock_search.return_value = [
+        {"title": "Haikyuu!!", "title_en": "Haikyu!!", "year": 2014, "type": "tv", "ids": {"simkl_id": 47270, "tmdb": "60863"}},
+        {"title": "Haikyuu!! To the Top", "title_en": "Haikyu!! To the Top", "year": 2020, "type": "tv",
+         "ids": {"simkl_id": 1229235, "tmdb": "60863"}},
+        {"title": "Dark Gathering", "year": 2023, "type": "tv", "ids": {"simkl_id": 1, "tmdb": "999"}},
+    ]
+    episodes = {47270: _anime_part(1, 1, 25), 1229235: _anime_part(4, 14, 12), 1: _anime_part(4, 1, 25)}
+    mock_episodes.side_effect = lambda sid, *a: episodes[sid]
+    result = resolve_season_entry("Haikyu!! (2014)", 4, 16, "cid", "token")
+    assert (result["simkl_id"], result["episode"]) == (1229235, 3)
+    # "Dark" must not match "Dark Gathering", which has no ID in common with it
+    assert resolve_season_entry("Dark", 4, 3, "cid", "token") is None
+
+
+@patch("simkl_mps.season_resolver.query_simkl_search")
+@patch("simkl_mps.season_resolver.get_episodes")
+def test_numbered_title_is_not_season_one_of_the_unnumbered_show(mock_episodes, mock_search):
+    # Regression: the live-action "The King's Avatar" (2019) resolved to the anime's second
+    # season, and "Persona" (2018) to "Persona 5 the Animation".
+    anime = {
+        "The King's Avatar": [{"title": "Quanzhi Gaoshou 2", "title_en": "The King&#039;s Avatar 2", "year": 2020,
+                               "type": "tv", "ids": {"simkl_id": 1124307, "tmdb": "71194"}}],
+        "Persona": [{"title": "Persona 5 the Animation", "year": 2018, "type": "tv",
+                     "all_titles": ["Persona 5 the Animation", "Persona 5 tv"], "ids": {"simkl_id": 706383}}],
+    }
+    mock_search.side_effect = lambda q, cid, token, media_type="anime": anime[q]
+    mock_episodes.side_effect = lambda sid, *a: {1124307: _anime_part(2, 1, 12), 706383: _anime_part(1, 1, 26)}[sid]
+    assert resolve_season_entry("The King's Avatar (2019)", 1, 6, "cid", "token") is None
+    assert resolve_season_entry("Persona (2018)", 1, 3, "cid", "token") is None
+
+
+@patch("simkl_mps.season_resolver.query_simkl_search")
+@patch("simkl_mps.season_resolver.get_episodes")
+def test_file_named_after_a_later_season_counts_from_one(mock_episodes, mock_search):
+    mock_search.return_value = [
+        {"title": "Bleach: Sennen Kessen Hen", "title_en": "Bleach: Thousand-Year Blood War", "year": 2022,
+         "type": "tv", "ids": {"simkl_id": 1323783}}]
+    mock_episodes.return_value = _anime_part(17, 1, 13)
+    result = resolve_season_entry("Bleach - Thousand-Year Blood War (2022)", 1, 5, "cid", "token")
+    assert (result["simkl_id"], result["season"], result["episode"]) == (1323783, 1, 5)

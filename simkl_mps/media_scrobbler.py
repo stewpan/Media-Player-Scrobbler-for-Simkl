@@ -25,7 +25,8 @@ from simkl_mps.simkl_api import (
     search_file,
     add_to_history,
     search_movie,
-    search_tv
+    search_tv,
+    filename_names_show
 )
 from simkl_mps.season_resolver import resolve_season_entry, title_tokens
 from simkl_mps.backlog_cleaner import BacklogCleaner
@@ -589,6 +590,9 @@ class MediaScrobbler:
 
     def _title_from_filename(self, filepath, guessit_info):
         """Best-effort title parsed from the filename, for validating file-search results."""
+        folder, name = os.path.split(filepath)
+        if folder and not filename_names_show(name):
+            return re.sub(r'[\\/]+', ' ', folder)  # "Breaking Bad/Season 01/S01E02.mkv"
         try:
             info = parse_media_title(os.path.basename(filepath))
             if info and info.get('title'):
@@ -598,6 +602,20 @@ class MediaScrobbler:
         if isinstance(guessit_info, dict) and guessit_info.get('title'):
             return str(guessit_info['title'])
         return None
+
+    @classmethod
+    def _is_other_version(cls, text, title_with_year, year, is_anime):
+        """Whether an identification with this ``year`` is a different version of the show.
+
+        The year in an episode's filename is the year the show started. That tells "One Piece
+        (1999)" from the 2023 series. Later anime seasons are entries with their own, later year.
+        """
+        code = cls._parse_episode_code(text)
+        wanted = re.search(r'\(((?:19|20)\d{2})\)', title_with_year or '')
+        if code is None or not wanted or not isinstance(year, int) or not year:
+            return False
+        difference = year - int(wanted.group(1))
+        return difference < -1 or (difference > 1 and not (is_anime and code[0] > 1))
 
     def _file_result_problem(self, result, filepath, guessit_info=None):
         """Describe why a /search/file result can't be right for this file, or return None."""
@@ -610,9 +628,20 @@ class MediaScrobbler:
             return f"a placeholder result (Title='{title}', Year={year})"
         if not result.get('show') and self._is_regular_episode(filepath):
             return f"the movie '{title}' for an episode"
+        if result.get('show') and self._parse_episode_code(os.path.basename(filepath)) \
+                and (result.get('episode') or {}).get('episode') is None:
+            # Simkl only recognized a title, often of another version: "One Piece (1999)
+            # S21E1050" comes back as the 2023 series. Adding the filename's numbers to that
+            # would scrobble a wrong episode.
+            return f"only a title '{title}' ({year}), not the episode,"
         expected_title = self._title_from_filename(filepath, guessit_info)
         if expected_title and not self._titles_roughly_match(expected_title, title):
             return f"an unrelated title '{title}' (expected ~'{expected_title}')"
+        ids = media_item.get('ids') or {}
+        is_anime = media_item.get('type') == 'anime' or any(ids.get(k) for k in ('mal', 'anidb', 'anilist'))
+        if self._is_regular_episode(filepath) and self._is_other_version(
+                os.path.basename(filepath), parse_filename_from_path(filepath), year, is_anime):
+            return f"another version of the show, '{title}' ({year}),"
         return None
 
     def _match_is_confident(self, original_input, simkl_type, result_title):
@@ -1102,6 +1131,9 @@ class MediaScrobbler:
             return season == 0
         if cached_info.get('type') == 'anime' and isinstance(cached_info.get('season'), int) and cached_info['season'] > 1:
             return False  # Simkl numbers every anime entry as season 1; this was a guess
+        if season > 0 and cls._is_other_version(
+                cache_key, cache_key, cached_info.get('year'), cached_info.get('type') == 'anime'):
+            return False
 
         def matches(display_key, raw_key, wanted):
             value = cached_info.get(display_key)
