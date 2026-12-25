@@ -11,7 +11,7 @@ import os
 import re
 import requests
 import pathlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 from collections import deque
 from typing import Any, Dict
@@ -94,13 +94,18 @@ class MediaScrobbler:
     """
     
     # Class constants
-    MAX_BACKLOG_ATTEMPTS = 5  # Maximum retry attempts for backlog items
+    # A backlog item is only given up after this many attempts *and* days. Attempts alone run
+    # out within an hour, so a longer Simkl outage or an expired login would delete scrobbles.
+    MAX_BACKLOG_ATTEMPTS = 5
+    BACKLOG_GIVE_UP_DAYS = 30
     # Runtime-plausibility guard: if the media actually being played is shorter
     # than this fraction of the title's official Simkl runtime, it's almost
     # certainly a clip / sample / wrong file rather than the full work, so we
     # refuse to mark it complete (and therefore never scrobble it). Being
     # *longer* than the official runtime is fine (extended cuts, trailing credits).
     RUNTIME_PLAUSIBILITY_RATIO = 0.5
+    # Shows only list an average, and single episodes can be much shorter than that.
+    EPISODE_RUNTIME_PLAUSIBILITY_RATIO = 0.25
 
     def __init__(self, app_data_dir, client_id=None, access_token=None, testing_mode=False):
         self.app_data_dir = pathlib.Path(app_data_dir) # Ensure it's a Path object
@@ -1368,6 +1373,13 @@ class MediaScrobbler:
         except Exception as e:
             logger.error(f"Error using guessit for offline fallback: {e}", exc_info=True)
 
+    def _set_runtime(self, minutes):
+        """Remember the official runtime, the reference for the plausibility guard."""
+        try:
+            self.runtime_seconds = int(minutes) * 60 or self.runtime_seconds
+        except (TypeError, ValueError):
+            pass
+
     def _process_simkl_search_result(self, result, original_input, cache_key, source_description,
                                      season_hint=None, episode_hint=None):
         """Processes a search result from Simkl (either file or title search) and updates state.
@@ -1454,11 +1466,7 @@ class MediaScrobbler:
 
         year = media_item.get('year')
         runtime_minutes = media_item.get('runtime') or episode_details_from_api.get('runtime')
-        if runtime_minutes:
-            try:
-                self.runtime_seconds = int(runtime_minutes) * 60
-            except (TypeError, ValueError):
-                pass
+        self._set_runtime(runtime_minutes)
 
         log_parts = [
             f"Simkl identified '{original_input}' as: Type='{self.media_type}'",
@@ -1476,6 +1484,12 @@ class MediaScrobbler:
         # These are initialized with values from the search_file result (media_item, episode_details_from_api)
         # self.simkl_id, self.movie_name, self.media_type, self.season, self.episode, year, runtime_minutes are already set.
         
+        if simkl_type == 'movie' and not runtime_minutes and is_internet_connected():
+            # Search results have no runtime, and the plausibility guard needs it
+            details = get_movie_details(self.simkl_id, self.client_id, self.access_token) or {}
+            runtime_minutes = details.get('runtime')
+            self._set_runtime(runtime_minutes)
+
         final_simkl_id_for_cache = self.simkl_id
         final_display_name_for_cache = self.movie_name
         final_media_type_for_cache = self.media_type
@@ -1522,6 +1536,7 @@ class MediaScrobbler:
                     if not episode_details_from_api.get('runtime') and detailed_show_info_api.get('runtime'):
                         try:
                             final_runtime_minutes_for_cache = int(detailed_show_info_api.get('runtime'))
+                            self._set_runtime(final_runtime_minutes_for_cache)
                         except (ValueError, TypeError):
                             logger.warning(f"Could not parse runtime from get_show_details: {detailed_show_info_api.get('runtime')}")
                 else:
@@ -1741,6 +1756,9 @@ class MediaScrobbler:
             logger.debug(f"'{display_title}' already marked as complete/backlogged. Skipping history add.")
             return False
 
+        if self._is_implausibly_short():
+            return False
+
         if self.last_backlog_attempt_time.get(cache_key_for_cooldown) and \
            (current_time - self.last_backlog_attempt_time[cache_key_for_cooldown] < cooldown_period):
             logger.info(f"Recently attempted to backlog '{display_title}'. Cooldown active. Marking complete and skipping.")
@@ -1751,7 +1769,7 @@ class MediaScrobbler:
             logger.error(f"Cannot add '{display_title}' to history: missing API credentials.")
             if self.simkl_id: # If we have an ID, we can backlog it
                 self._add_to_backlog_due_to_issue(
-                    self.simkl_id, display_title, "missing_credentials",
+                    self._backlog_key(), display_title, "missing_credentials",
                     {"simkl_id": self.simkl_id, "type": self.media_type, "season": self.season, "episode": self.episode}
                 )
                 self._send_notification("Auth Error", f"'{display_title}' needs sync (missing creds). Added to backlog.", critical=True)
@@ -1801,7 +1819,7 @@ class MediaScrobbler:
         if not is_internet_connected():
             logger.warning(f"Offline: Adding '{display_title}' (ID: {self.simkl_id}) to backlog.")
             self._add_to_backlog_due_to_issue(
-                self.simkl_id, display_title, "offline_with_id",
+                self._backlog_key(), display_title, "offline_with_id",
                 {"simkl_id": self.simkl_id, "type": self.media_type, "season": self.season, "episode": self.episode}
             )
             self._send_notification("Offline: Added to Backlog", f"'{display_title}' will sync when online.", offline_only=True)
@@ -1873,7 +1891,7 @@ class MediaScrobbler:
             else: # API call made, but returned failure (e.g., Simkl error)
                 logger.warning(f"Failed to add {log_item_desc} to Simkl history (API indicated failure). Adding to backlog.")
                 self._add_to_backlog_due_to_issue(
-                    self.simkl_id, display_title, "api_sync_fail",
+                    self._backlog_key(), display_title, "api_sync_fail",
                     {"simkl_id": self.simkl_id, "type": self.media_type, "season": self.season, "episode": self.episode, "error": "API_FAIL"}
                 )
                 self._send_notification("Online Sync Failed", f"'{display_title}' couldn't sync. Added to backlog.")
@@ -1881,7 +1899,7 @@ class MediaScrobbler:
         except RequestException as e: # Network errors
             logger.warning(f"Network error adding {log_item_desc} to history: {e}. Adding to backlog.")
             self._add_to_backlog_due_to_issue(
-                self.simkl_id, display_title, "api_network_error",
+                self._backlog_key(), display_title, "api_network_error",
                 {"simkl_id": self.simkl_id, "type": self.media_type, "season": self.season, "episode": self.episode, "error": str(e)}
             )
             self._send_notification("Sync Network Error", f"'{display_title}' couldn't sync. Added to backlog.")
@@ -1889,11 +1907,18 @@ class MediaScrobbler:
         except Exception as e: # Other unexpected errors
             logger.error(f"Unexpected error adding {log_item_desc} to history: {e}", exc_info=True)
             self._add_to_backlog_due_to_issue(
-                self.simkl_id, display_title, "api_exception",
+                self._backlog_key(), display_title, "api_exception",
                 {"simkl_id": self.simkl_id, "type": self.media_type, "season": self.season, "episode": self.episode, "error": str(e)}
             )
             self._send_notification("Sync Error", f"Error syncing '{display_title}'. Added to backlog.")
             return False
+
+    def _backlog_key(self):
+        """Backlog key of the current item. All episodes of a season share one Simkl ID, so the
+        episode is part of the key; otherwise the next episode would replace the queued one."""
+        if self.media_type in ('show', 'anime') and self.episode is not None:
+            return f"{self.simkl_id}_s{self.season}e{self.episode}"
+        return self.simkl_id
 
     def _add_to_backlog_due_to_issue(self, item_key_for_backlog, title_for_backlog, reason_code, backlog_data_payload):
         """Helper to add item to backlog, set completed flag, and log."""
@@ -2172,9 +2197,19 @@ class MediaScrobbler:
             logger.error(f"Error storing in local watch history (ID: {simkl_id}): {e}", exc_info=True)
 
 
+    def _has_permanently_failed(self, item_data):
+        """Whether a backlog item has been tried often enough, for long enough, to give up."""
+        if item_data.get("attempt_count", 0) < self.MAX_BACKLOG_ATTEMPTS:
+            return False
+        try:
+            queued_at = datetime.fromisoformat(item_data.get("timestamp"))
+            return datetime.now(queued_at.tzinfo) - queued_at > timedelta(days=self.BACKLOG_GIVE_UP_DAYS)
+        except (TypeError, ValueError):
+            return False  # age unknown: keep it
+
     def remove_failed_backlog_items(self):
         """
-        Remove backlog items that have permanently failed (exceeded MAX_BACKLOG_ATTEMPTS).
+        Remove backlog items that have permanently failed (see _has_permanently_failed).
         Returns the number of items removed.
         """
         removed_count = 0
@@ -2183,14 +2218,16 @@ class MediaScrobbler:
         items_to_remove = []
         
         for item_key, item_data in pending_items_dict.items():
-            attempt_count = item_data.get("attempt_count", 0)
-            if attempt_count >= self.MAX_BACKLOG_ATTEMPTS:
+            if self._has_permanently_failed(item_data):
                 items_to_remove.append((item_key, item_data))
         
         for item_key, item_data in items_to_remove:
             title = item_data.get("title", item_key)
             attempt_count = item_data.get("attempt_count", 0)
-            logger.info(f"[Backlog] Removing permanently failed item: '{title}' (Key: {item_key}, Attempts: {attempt_count})")
+            logger.warning(f"[Backlog] Removing permanently failed item: '{title}' (Key: {item_key}, Attempts: {attempt_count}, "
+                           f"Last error: {item_data.get('last_error')})")
+            self._send_notification("Scrobble given up", f"'{title}' could not be synced to Simkl for "
+                                                         f"{self.BACKLOG_GIVE_UP_DAYS} days.")
             self.backlog_cleaner.remove(item_key)
             # Clean up any notification throttle data for this item
             self._backlog_notification_throttle.pop(item_key, None)
@@ -2258,7 +2295,7 @@ class MediaScrobbler:
                 attempt_count = item_data.get("attempt_count", 0)
                 last_attempt_ts = item_data.get("last_attempt_timestamp")
 
-                if attempt_count >= self.MAX_BACKLOG_ATTEMPTS:
+                if self._has_permanently_failed(item_data):
                     # This should rarely happen now since we remove failed items at the start
                     logger.debug(f"[Backlog] Item '{display_title}' (Key: {item_key}) max attempts reached. Removing permanently.")
                     self.backlog_cleaner.remove(item_key)
@@ -2266,7 +2303,7 @@ class MediaScrobbler:
                     continue
 
                 if last_attempt_ts:
-                    retry_delay = BASE_RETRY_DELAY_SECONDS * (2 ** min(attempt_count, 6)) # Cap exponential backoff
+                    retry_delay = BASE_RETRY_DELAY_SECONDS * (2 ** min(attempt_count, 9)) # Exponential backoff, up to 8.5 hours
                     if current_time - last_attempt_ts < retry_delay:
                         logger.debug(f"[Backlog] Item '{display_title}' (Key: {item_key}) in retry cooldown. Skipping.")
                         continue
@@ -2714,7 +2751,9 @@ class MediaScrobbler:
         # If self.total_duration_seconds is known from player for the current item, it's often more accurate
         # This check should happen AFTER episode-specific runtime is considered.
         # If player duration is available and this cache entry is for the currently playing item, prefer player duration.
+        # Never for a clip: its length would become the reference of the plausibility guard.
         if self.total_duration_seconds is not None and self.currently_tracking and \
+           not self._duration_is_implausible() and \
            (original_title_key.lower() == self.currently_tracking.lower() or \
             (original_filepath_if_any and self.current_filepath and \
              os.path.basename(original_filepath_if_any).lower() == os.path.basename(self.current_filepath).lower())):
@@ -2845,31 +2884,40 @@ class MediaScrobbler:
         played = self.total_duration_seconds
         if not runtime or not played or runtime <= 0 or played <= 0:
             return False
-        return played < runtime * self.RUNTIME_PLAUSIBILITY_RATIO
+        return played < runtime * self._runtime_plausibility_ratio()
+
+    def _runtime_plausibility_ratio(self):
+        is_episode = self.media_type in ('show', 'anime', 'episode')
+        return self.EPISODE_RUNTIME_PLAUSIBILITY_RATIO if is_episode else self.RUNTIME_PLAUSIBILITY_RATIO
+
+    def _is_implausibly_short(self):
+        """Runtime-plausibility guard: a short clip, sample or wrong file must not count as
+        watched just because it reached the threshold of its own (tiny) length."""
+        if not self._duration_is_implausible():
+            return False
+        played = self.total_duration_seconds
+        runtime = self.runtime_seconds
+        logger.warning(
+            f"Runtime mismatch for '{self.movie_name or self.currently_tracking}': "
+            f"played media is ~{played / 60:.0f} min but Simkl lists ~{runtime / 60:.0f} min "
+            f"(< {self._runtime_plausibility_ratio():.0%}). Not marking complete / not scrobbling."
+        )
+        self._send_throttled_notification(
+            f"runtime_mismatch_{self.simkl_id or self.currently_tracking}",
+            "Scrobble skipped — runtime mismatch",
+            f"'{self.movie_name or self.currently_tracking}' is only ~{played / 60:.0f} min long, "
+            f"but Simkl lists ~{runtime / 60:.0f} min. Looks like a clip or the wrong file, "
+            f"so it was not marked as watched.",
+            throttle_minutes=60,
+        )
+        return True
 
     def is_complete(self, threshold_override=None):
         """Checks if the currently tracked media has met the completion threshold."""
         if not self.currently_tracking: return False
         if self.completed: return True # Already marked
 
-        # Runtime-plausibility guard: don't let a short clip / sample / wrong file
-        # complete just because it reached the threshold of its own (tiny) length.
-        if self._duration_is_implausible():
-            played = self.total_duration_seconds
-            runtime = self.runtime_seconds
-            logger.warning(
-                f"Runtime mismatch for '{self.movie_name or self.currently_tracking}': "
-                f"played media is ~{played / 60:.0f} min but Simkl lists ~{runtime / 60:.0f} min "
-                f"(< {self.RUNTIME_PLAUSIBILITY_RATIO:.0%}). Not marking complete / not scrobbling."
-            )
-            self._send_throttled_notification(
-                f"runtime_mismatch_{self.simkl_id or self.currently_tracking}",
-                "Scrobble skipped — runtime mismatch",
-                f"'{self.movie_name or self.currently_tracking}' is only ~{played / 60:.0f} min long, "
-                f"but Simkl lists ~{runtime / 60:.0f} min. Looks like a clip or the wrong file, "
-                f"so it was not marked as watched.",
-                throttle_minutes=60,
-            )
+        if self._is_implausibly_short():
             return False
 
         threshold_to_use = threshold_override if threshold_override is not None else self.completion_threshold
