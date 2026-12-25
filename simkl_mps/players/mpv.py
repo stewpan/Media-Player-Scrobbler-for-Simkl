@@ -47,6 +47,7 @@ class MPVIntegration:
         self.platform = platform.system()
         self.ipc_path = self._find_ipc_path()
         self.connection = None
+        self._received = b""  # Data from the current connection that isn't processed yet
         self.ipc_lock = Lock()  # Ensure only one command runs at a time
         self.request_id_counter = 1
         logger.info(f"MPV Integration initialized. IPC Path: {self.ipc_path}")
@@ -142,6 +143,7 @@ class MPVIntegration:
         """Establish connection to the MPV IPC interface."""
         if self.connection:
             return  # Already connected
+        self._received = b""
 
         try:
             if self.platform == "Windows":
@@ -249,15 +251,34 @@ class MPVIntegration:
             self._disconnect()  # Disconnect on error
             raise e
 
+    def _pop_response(self) -> dict | None:
+        """Take the next command response out of the received data, skipping events.
+
+        MPV can answer several commands in one chunk, so whatever follows the returned
+        response stays available for the next call.
+        """
+        while b'\n' in self._received:
+            line, self._received = self._received.split(b'\n', 1)
+            try:
+                response = json.loads(line.decode('utf-8', errors='ignore'))
+            except json.JSONDecodeError:
+                logger.warning(f"Invalid JSON from MPV: {line[:100]}")
+                continue
+            if 'request_id' in response:
+                return response
+        return None
+
     def _receive_response_windows(self, timeout=MPV_TIMEOUT) -> dict | None:
         """Receive and parse a JSON response from MPV on Windows."""
         if not WINDOWS_IMPORT_SUCCESS:
             raise MPVError("Windows IPC requires pywin32.")
             
-        response_data = b""
         start_time = time.monotonic()
         
         while time.monotonic() - start_time < timeout:
+            response = self._pop_response()
+            if response:
+                return response
             try:
                 # Check if pipe has any data
                 try:
@@ -275,7 +296,7 @@ class MPVIntegration:
                     try:
                         hr, data = win32file.ReadFile(self.connection, min(bytes_available, 4096))
                         if data:
-                            response_data += data
+                            self._received += data
                     except pywintypes.error as e:
                         if e.winerror == 109:  # ERROR_BROKEN_PIPE
                             self._disconnect()
@@ -285,35 +306,30 @@ class MPVIntegration:
                     # No data available, sleep briefly
                     time.sleep(MIN_READ_INTERVAL)
                     
-                # Process any complete JSON lines in the response
-                if b'\n' in response_data:
-                    line, response_data = response_data.split(b'\n', 1)
-                    try:
-                        response_dict = json.loads(line.decode('utf-8', errors='ignore'))
-                        # Only return command responses (with request_id), ignore events
-                        if 'request_id' in response_dict:
-                            return response_dict
-                    except json.JSONDecodeError:
-                        logger.warning(f"Invalid JSON from MPV: {line[:100]}")
-            
             except Exception as e:
                 logger.error(f"Error reading from MPV pipe: {e}", exc_info=True)
                 self._disconnect()
                 return None
                 
+        response = self._pop_response()
+        if response:
+            return response
+
         # Timeout reached
         logger.warning(f"Timeout waiting for MPV response after {timeout}s")
         return None
 
     def _receive_response_posix(self, timeout=MPV_TIMEOUT) -> dict | None:
         """Receive and parse a JSON response from MPV on POSIX systems."""
-        response_data = b""
         start_time = time.monotonic()
         
         # Set socket to non-blocking mode for select
         self.connection.setblocking(False)
         
         while time.monotonic() - start_time < timeout:
+            response = self._pop_response()
+            if response:
+                return response
             try:
                 # Use select to wait for data with timeout
                 ready, _, _ = select.select([self.connection], [], [], MIN_READ_INTERVAL)
@@ -324,28 +340,21 @@ class MPVIntegration:
                             logger.debug("MPV socket closed during read")
                             self._disconnect()
                             return None
-                        response_data += chunk
+                        self._received += chunk
                     except ConnectionError:
                         logger.debug("Connection error while reading from MPV socket")
                         self._disconnect()
                         return None
                     
-                # Process any complete JSON lines in the response
-                if b'\n' in response_data:
-                    line, response_data = response_data.split(b'\n', 1)
-                    try:
-                        response_dict = json.loads(line.decode('utf-8', errors='ignore'))
-                        # Only return command responses (with request_id), ignore events
-                        if 'request_id' in response_dict:
-                            return response_dict
-                    except json.JSONDecodeError:
-                        logger.warning(f"Invalid JSON from MPV: {line[:100]}")
-            
             except Exception as e:
                 logger.error(f"Error reading from MPV socket: {e}", exc_info=True)
                 self._disconnect()
                 return None
                 
+        response = self._pop_response()
+        if response:
+            return response
+
         # Timeout reached
         logger.warning(f"Timeout waiting for MPV response after {timeout}s")
         return None

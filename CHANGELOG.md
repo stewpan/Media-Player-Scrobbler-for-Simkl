@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.9] - 2026-12-25
+
+### Fixed
+- **Queued scrobbles no longer replace each other.** Scrobbles that fail are queued and sent
+  later, but the queue had room for only one episode per season. Watching two episodes while
+  offline or during a Simkl outage lost the first one.
+- **Queued scrobbles are kept for 30 days.** They were deleted after five attempts, about half an
+  hour, so a longer outage or an expired login lost them. You now get a notification if one is
+  given up.
+- **mpv: the playback position is no longer lost at random.** When mpv answered several questions
+  at once, only the first answer was used. Episodes were then sometimes never marked as watched,
+  and every check took about a second.
+- **The runtime guard from 2.8.5 now works.** It was never called during playback, and the runtime
+  of movies was unknown, so a 5-minute clip could still be scrobbled as a full movie. Episodes are
+  only skipped below 25% of the listed runtime, because shows list an average.
+
 ## [2.8.8] - 2026-12-25
 
 ### Fixed

@@ -659,3 +659,77 @@ def test_backlog_does_not_sync_an_episode_as_a_movie(scrobbler, online, file_res
     assert ok
     assert (item["simkl_id"], item["type"], item["season"], item["episode"]) == (2743422, "anime", 1, 13)
     assert searched == [("Re ZERO, Starting Life in Another World (2016)", 4, 13)]
+
+
+# --- scrobbles must not get lost ----------------------------------------------
+
+def _watch(scrobbler, episode, simkl_id=2204668):
+    scrobbler.stop_tracking()
+    scrobbler.currently_tracking = f"Mushoku Tensei S02E{episode + 12}"
+    scrobbler.simkl_id, scrobbler.media_type = simkl_id, "anime"
+    scrobbler.movie_name, scrobbler.season, scrobbler.episode = "Mushoku Tensei II", 1, episode
+    scrobbler._attempt_add_to_history()
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_failed_scrobbles_of_one_season_are_all_queued(scrobbler, monkeypatch, connected):
+    # Regression: the queue was keyed on the Simkl ID, which all episodes of a season share.
+    import simkl_mps.media_scrobbler as ms
+    monkeypatch.setattr(ms, "is_internet_connected", lambda: connected)
+    monkeypatch.setattr(ms, "add_to_history", lambda *a, **k: None)
+    monkeypatch.setattr(ms, "is_rewatch", lambda *a, **k: False)
+    for episode in (10, 11, 11):
+        _watch(scrobbler, episode)
+    queued = scrobbler.backlog_cleaner.get_pending().values()
+    assert sorted((item["simkl_id"], item["season"], item["episode"]) for item in queued) == [
+        (2204668, 1, 10), (2204668, 1, 11)]
+
+    sent = []
+    monkeypatch.setattr(ms, "is_internet_connected", lambda: True)
+    monkeypatch.setattr(ms, "add_to_history", lambda payload, *a: sent.append(payload) or {"added": {}})
+    monkeypatch.setattr(ms, "get_show_details", lambda *a, **k: {"title": "Mushoku Tensei II", "type": "anime"})
+    scrobbler.process_backlog()
+    assert sorted(p["shows"][0]["seasons"][0]["episodes"][0]["number"] for p in sent) == [10, 11]
+    assert not scrobbler.backlog_cleaner.get_pending()
+
+
+@pytest.mark.parametrize("attempts, days, kept", [(5, 2, True), (50, 29, True), (3, 40, True), (5, 31, False)])
+def test_queue_gives_up_only_after_a_month(scrobbler, attempts, days, kept):
+    # Regression: five failed attempts, about half an hour of outage, deleted the scrobble.
+    from datetime import datetime, timedelta
+    scrobbler.backlog_cleaner.add("1_s1e1", "Show", {"simkl_id": 1, "type": "show", "season": 1, "episode": 1})
+    scrobbler.backlog_cleaner.update_item("1_s1e1", {
+        "attempt_count": attempts, "timestamp": (datetime.now() - timedelta(days=days)).isoformat()})
+    scrobbler.remove_failed_backlog_items()
+    assert bool(scrobbler.backlog_cleaner.get_pending()) is kept
+
+
+@pytest.mark.parametrize("media_type, played, runtime, sent", [
+    ("movie", 9, 90, False),
+    ("movie", 88, 90, True),
+    ("anime", 2, 24, False),   # sample of an episode
+    ("show", 6, 15, True),     # anthology: episodes are much shorter than the listed average
+])
+def test_short_file_is_not_scrobbled(scrobbler, monkeypatch, media_type, played, runtime, sent):
+    # Regression: the guard was only in is_complete(), which playback never called.
+    import simkl_mps.media_scrobbler as ms
+    payloads = []
+    monkeypatch.setattr(ms, "is_internet_connected", lambda: True)
+    monkeypatch.setattr(ms, "is_rewatch", lambda *a, **k: False)
+    monkeypatch.setattr(ms, "add_to_history", lambda payload, *a: payloads.append(payload) or {"added": {}})
+    monkeypatch.setattr(scrobbler, "_store_in_watch_history", lambda *a, **k: None)
+    scrobbler.currently_tracking = scrobbler.movie_name = "Some Title"
+    scrobbler.simkl_id, scrobbler.media_type, scrobbler.season, scrobbler.episode = 1, media_type, 1, 1
+    scrobbler.total_duration_seconds, scrobbler.runtime_seconds = played * 60, runtime * 60
+    scrobbler.current_position_seconds = played * 60
+    scrobbler.stop_tracking()
+    assert bool(payloads) is sent
+
+
+def test_movie_runtime_is_looked_up_for_the_guard(scrobbler, online):
+    import simkl_mps.media_scrobbler as ms
+    online.setattr(ms, "search_movie", lambda *a, **k: {
+        "movie": {"title": "Inception", "year": 2010, "ids": {"simkl": 472214}}})
+    online.setattr(ms, "get_movie_details", lambda *a, **k: {"title": "Inception", "runtime": 148})
+    scrobbler._start_new_media_item("Inception (2010)", "/m/Inception (2010).mkv", "movie", {"title": "Inception"})
+    assert (scrobbler.simkl_id, scrobbler.runtime_seconds) == (472214, 148 * 60)
