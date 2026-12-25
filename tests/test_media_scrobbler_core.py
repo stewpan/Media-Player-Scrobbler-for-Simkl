@@ -414,3 +414,248 @@ def test_cached_tv_type_normalized_and_se_backfilled(scrobbler):
     assert scrobbler.media_type == "show"
     assert (scrobbler.season, scrobbler.episode) == (3, 1)
     assert scrobbler._build_add_to_history_payload(watched_at=WATCHED_AT) is not None
+
+
+# --- episodes must not be identified as something else (2.8.8) -------------------
+
+RE_ZERO = "Re - ZERO, Starting Life in Another World (2016) - S04E13 - 079 - TBA [CR WEBDL-1080p]-Erai-raws.mkv"
+MUSHOKU = "Mushoku Tensei - Jobless Reincarnation (2021) - S02E{:02d} - Title [CR WEBDL-1080p].mkv"
+RE_MOVIE = {"type": "movie", "movie": {"title": "...Re", "year": 2016, "ids": {"simkl": 706736}}}
+
+
+@pytest.fixture
+def online(monkeypatch):
+    """Simkl reachable, but only through what a test provides."""
+    import simkl_mps.media_scrobbler as ms
+    monkeypatch.setattr(ms, "is_internet_connected", lambda: True)
+    monkeypatch.setattr(ms, "get_show_details", lambda *a, **k: None)
+    monkeypatch.setattr(ms, "resolve_season_entry", lambda *a, **k: None)
+    monkeypatch.setattr(ms, "search_file", lambda *a, **k: None)
+
+    def no_movie_search(*a, **k):
+        raise AssertionError("an episode must not be searched as a movie")
+    monkeypatch.setattr(ms, "search_movie", no_movie_search)
+    return monkeypatch
+
+
+def _resolved(simkl_id, episode, title="Resolved Anime"):
+    return {"simkl_id": simkl_id, "title": title, "type": "anime", "season": 1, "episode": episode,
+            "raw_result": {"title": title, "year": 2024, "ids": {"simkl": simkl_id}}}
+
+
+@pytest.mark.parametrize("path, sent", [
+    ("/Users/me/Movies/" + RE_ZERO, RE_ZERO),
+    ("C:\\TV\\Show.Name.S01.E02.mkv", "Show.Name.S01.E02.mkv"),
+    ("/tv/24/24 - S01E02.mkv", "24 - S01E02.mkv"),
+    # Without a show name in the filename, the folders are needed
+    ("/tv/Breaking Bad/Season 01/S01E02.mkv", "/tv/Breaking Bad/Season 01/S01E02.mkv"),
+    ("/tv/Breaking Bad/Season 01/[Group] S01E02.mkv", "/tv/Breaking Bad/Season 01/[Group] S01E02.mkv"),
+    ("/movies/Inception (2010).mkv", "/movies/Inception (2010).mkv"),
+])
+def test_file_search_sends_filename_without_folders(path, sent, monkeypatch):
+    # Regression: with folders in front, Simkl identified this Re:ZERO episode as "...Re".
+    import simkl_mps.simkl_api as api
+    posted = {}
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {}
+    monkeypatch.setattr(api, "is_internet_connected", lambda: True)
+    monkeypatch.setattr(api.requests, "post", lambda url, headers, json: posted.update(json) or Response())
+    api.search_file(path, "cid")
+    assert posted == {"file": sent}
+
+
+@pytest.mark.parametrize("expected, candidate, match", [
+    ("Re ZERO, Starting Life in Another World", "...Re", False),
+    ("The Bear", "The Wire", False),          # only a stopword in common
+    ("Up", "Up", True),
+    ("FROM", "From", True),
+    ("Avatar", "Avatar: The Last Airbender", True),
+])
+def test_titles_roughly_match_short_titles(expected, candidate, match):
+    assert MediaScrobbler._titles_roughly_match(expected, candidate) is match
+
+
+def test_movie_is_never_confident_for_an_episode(scrobbler):
+    assert scrobbler._match_is_confident("Justice League - S01E02.mkv", "movie", "Justice League") is False
+    # TVDB files movies as specials, so season 0 can be one
+    assert scrobbler._match_is_confident("Justice League - S00E02.mkv", "movie", "Justice League") is True
+
+
+def test_movie_result_for_episode_falls_back_to_resolver(scrobbler, online):
+    import simkl_mps.media_scrobbler as ms
+    online.setattr(ms, "search_file", lambda *a, **k: RE_MOVIE)
+    online.setattr(ms, "resolve_season_entry", lambda *a, **k: _resolved(2743422, 13))
+
+    scrobbler._start_new_media_item(
+        "Re ZERO, Starting Life in Another World (2016) S04E13", "/m/" + RE_ZERO, "episode",
+        {"title": "Re", "season": 4, "episode": 13, "type": "episode"})
+
+    assert (scrobbler.simkl_id, scrobbler.media_type) == (2743422, "anime")
+    assert (scrobbler.season, scrobbler.episode) == (1, 13)             # what is scrobbled
+    assert (scrobbler.display_season, scrobbler.display_episode) == (4, 13)  # what is shown
+
+
+def test_bare_episode_filename_is_checked_against_its_folders(scrobbler):
+    result = {"type": "episode", "show": {"title": "Breaking Bad", "year": 2008, "ids": {"simkl": 11121}},
+              "episode": {"season": 1, "episode": 2}}
+    assert scrobbler._file_result_problem(result, "/tv/Breaking Bad/Season 01/S01E02 - Cat's in the Bag.mkv") is None
+    assert scrobbler._file_result_problem(result, "/tv/The Wire/Season 01/S01E02.mkv")
+
+
+def test_title_only_file_result_is_not_combined_with_filename_numbers(scrobbler, online):
+    # Regression: Simkl recognized just a title for "One Piece (1999)" and returned the 2023 series.
+    # The filename's season/episode were then added to it.
+    import simkl_mps.media_scrobbler as ms
+    online.setattr(ms, "search_file", lambda *a, **k: {
+        "type": "show", "show": {"title": "ONE PIECE", "year": 2023, "ids": {"simkl": 1482762}}})
+    online.setattr(ms, "resolve_season_entry", lambda *a, **k: _resolved(38636, 1050, "One Piece"))
+    scrobbler._start_new_media_item(
+        "One Piece (1999) S21E159", "/m/One Piece (1999) - S21E159 - 1050 - Title.mkv", "episode",
+        {"title": "One Piece", "season": 21, "episode": 159, "type": "episode"})
+    assert (scrobbler.simkl_id, scrobbler.season, scrobbler.episode) == (38636, 1, 1050)
+
+
+@pytest.mark.parametrize("filename, show, rejected", [
+    ("Sherlock (2010) - S02E01 - X.mkv", {"title": "SHErlock", "year": 2023, "ids": {"simkl": 2466805}}, True),
+    ("Sherlock.2010.S02E01.1080p.mkv", {"title": "SHErlock", "year": 2023, "ids": {"simkl": 2466805}}, True),
+    ("Avatar - The Last Airbender (2024) - S01E06.mkv",
+     {"title": "Avatar: The Last Airbender", "year": 2005, "ids": {"simkl": 4390}}, True),
+    ("Fruits Basket (2001) - S01E03.mkv", {"title": "Fruits Basket", "year": 2019, "ids": {"simkl": 1, "mal": "2"}}, True),
+    # Sources can differ by a year, later anime seasons have their own year, and no year says nothing
+    ("Persona (2018) - S01E03.mkv", {"title": "Persona", "year": 2019, "ids": {"simkl": 1}}, False),
+    ("Overlord (2015) - S04E07.mkv", {"title": "Overlord IV", "year": 2022, "ids": {"simkl": 1, "mal": "2"}}, False),
+    ("Sherlock - S02E01.mkv", {"title": "Sherlock", "year": 2010, "ids": {"simkl": 20953}}, False),
+])
+def test_file_result_from_another_year_is_another_version(scrobbler, filename, show, rejected):
+    # Regression: Simkl's file search ignores the year, so "Avatar (2005)" was scrobbled as the 2024 series.
+    result = {"type": "episode", "show": show, "episode": {"season": 1, "episode": 1}}
+    assert bool(scrobbler._file_result_problem(result, "/tv/" + filename)) is rejected
+
+
+def test_cached_match_with_another_version_is_dropped(scrobbler):
+    entry = {"simkl_id": 1398568, "movie_name": "Avatar: The Last Airbender", "type": "show", "season": 2, "episode": 6}
+    key = "avatar - the last airbender (2005) - s02e06.mkv"
+    assert not scrobbler._cached_info_fits(key, {**entry, "year": 2024})
+    assert scrobbler._cached_info_fits(key, {**entry, "year": 2005})
+
+
+def test_unresolvable_episode_is_not_identified(scrobbler, online):
+    import simkl_mps.media_scrobbler as ms
+    online.setattr(ms, "search_file", lambda *a, **k: RE_MOVIE)
+    scrobbler._start_new_media_item(
+        "Re ZERO, Starting Life in Another World (2016) S04E13", "/m/" + RE_ZERO, "episode",
+        {"title": "Re", "season": 4, "episode": 13, "type": "episode"})
+    assert scrobbler.simkl_id is None
+
+
+def test_split_season_scrobbles_episode_of_the_part(scrobbler, online):
+    import simkl_mps.media_scrobbler as ms
+    online.setattr(ms, "resolve_season_entry",
+                   lambda *a, **k: _resolved(2204668, 10, "Mushoku Tensei II: Isekai Ittara Honki Dasu"))
+    scrobbler._start_new_media_item(
+        "Mushoku Tensei Jobless Reincarnation (2021) S02E22", "/m/" + MUSHOKU.format(22), "episode",
+        {"title": "Mushoku Tensei", "season": 2, "episode": 22, "type": "episode"})
+    show = scrobbler._build_add_to_history_payload(watched_at=WATCHED_AT)["shows"][0]
+    assert show["ids"] == {"simkl": 2204668}
+    assert show["seasons"] == [{"number": 1, "episodes": [{"number": 10, "watched_at": WATCHED_AT}]}]
+
+
+def test_season_zero_is_not_searched_as_season_one(scrobbler, online):
+    import simkl_mps.media_scrobbler as ms
+    seasons = []
+    online.setattr(ms, "resolve_season_entry", lambda title, season, *a, **k: seasons.append(season))
+    online.setattr(ms, "search_movie", lambda *a, **k: None)
+    scrobbler._identify_movie("Some Show S00E01")
+    assert seasons == [0, 0]
+
+
+@pytest.mark.parametrize("title, parts", [
+    ("Some Show S01E02", (True, "Some Show", 1, 2)),
+    ("Some Show (2020) s01.e02 Extra", (True, "Some Show (2020)", 1, 2)),
+    ("Some Show S01E01E02", (True, "Some Show", 1, 1)),
+    ("Some Show 1x02", (True, "Some Show", 1, 2)),
+    ("Some Show S03", (True, "Some Show", 3, None)),
+    ("One Piece E1000", (False, "One Piece E1000", None, None)),  # a lone E code has at most three digits
+    ("Inception", (False, "Inception", None, None)),
+])
+def test_split_episode_title(title, parts):
+    assert MediaScrobbler._split_episode_title(title) == parts
+
+
+# --- media cache ----------------------------------------------------------------
+
+def test_playing_another_episode_does_not_overwrite_the_first(scrobbler):
+    # Regression: S02E22 was scrobbled as E19 after S02E19 had been opened briefly.
+    for episode in (22, 19):
+        scrobbler.cache_media_info(MUSHOKU.format(episode), 1863030, "Mushoku Tensei II", "anime",
+                                   season=1, episode=episode, season_display=2, episode_display=episode)
+    assert scrobbler.media_cache.get(MUSHOKU.format(22))["episode"] == 22
+    assert scrobbler.media_cache.get(MUSHOKU.format(19))["episode"] == 19
+
+
+def test_show_level_update_keeps_episode_numbers(scrobbler):
+    key = MUSHOKU.format(22)
+    scrobbler.cache_media_info(key, 2204668, "Mushoku Tensei II", "anime", season=1, episode=10,
+                               season_display=2, episode_display=22)
+    # Simkl's show details carry season=2 for this entry, without an episode
+    scrobbler.cache_media_info(key, 2204668, "Mushoku Tensei II", "anime", season=2, overview="Text")
+    cached = scrobbler.media_cache.get(key)
+    assert (cached["season"], cached["episode"], cached["overview"]) == (1, 10, "Text")
+
+
+@pytest.mark.parametrize("key, info, fits", [
+    (RE_ZERO, {"type": "movie"}, False),
+    ("Inception (2010).mkv", {"type": "movie"}, True),
+    ("Show - S00E01.mkv", {"type": "movie"}, True),
+    ("Rick and Morty - S09E05.mkv", {"type": "show", "season": 9, "episode": 7}, False),
+    ("Rick and Morty - S09E05.mkv", {"type": "show", "season": 9, "episode": 5}, True),
+    ("Rick and Morty - S09E05E06.mkv", {"type": "show", "season": 9, "episode": 5, "episode_display": [5, 6]}, True),
+    # Simkl's own numbers differ from the filename; the displayed ones must match it
+    (MUSHOKU.format(22), {"type": "anime", "season": 1, "episode": 10, "season_display": 2, "episode_display": 22}, True),
+    (MUSHOKU.format(22), {"type": "anime", "season": 2, "episode": 22, "season_display": 2, "episode_display": 22}, False),
+    ("the bear (2022) s05e02", {"type": "tv"}, False),
+])
+def test_cached_info_must_fit_the_episode(key, info, fits):
+    assert MediaScrobbler._cached_info_fits(key, {"simkl_id": 1, **info}) is fits
+
+
+def test_wrong_cached_movie_is_dropped_and_reidentified(scrobbler, online):
+    import simkl_mps.media_scrobbler as ms
+    scrobbler.media_cache.set(RE_ZERO, {"simkl_id": 706736, "movie_name": "...Re", "type": "movie"})
+    online.setattr(ms, "resolve_season_entry", lambda *a, **k: _resolved(2743422, 13))
+    scrobbler._start_new_media_item(
+        "Re ZERO, Starting Life in Another World (2016) S04E13", "/m/" + RE_ZERO, "episode",
+        {"title": "Re", "season": 4, "episode": 13, "type": "episode"})
+    assert scrobbler.simkl_id == 2743422
+    assert scrobbler.media_cache.get(RE_ZERO) is None
+
+
+def test_same_title_seasons_are_not_mixed_up_in_cache(scrobbler):
+    # Every season of Jujutsu Kaisen may be titled the same, and each is numbered from S01E01.
+    scrobbler.media_cache.set("jujutsu kaisen - s02e05.mkv", {
+        "simkl_id": 1847578, "movie_name": "Jujutsu Kaisen", "type": "anime",
+        "season": 1, "episode": 5, "season_display": 2, "episode_display": 5})
+    assert scrobbler._find_cached_episode("Jujutsu Kaisen", 1, 5) is None
+    assert scrobbler._find_cached_episode("Jujutsu Kaisen", 2, 5)["simkl_id"] == 1847578
+
+
+# --- backlog --------------------------------------------------------------------
+
+@pytest.mark.parametrize("file_result", [RE_MOVIE, _placeholder_result(), None])
+def test_backlog_does_not_sync_an_episode_as_a_movie(scrobbler, online, file_result):
+    import simkl_mps.media_scrobbler as ms
+    searched = []
+    online.setattr(ms, "search_file", lambda *a, **k: file_result)
+    online.setattr(ms, "resolve_season_entry",
+                   lambda title, season, episode, *a, **k: searched.append((title, season, episode)) or _resolved(2743422, 13))
+    path = "/m/" + RE_ZERO
+    ok, item, _ = scrobbler._resolve_backlog_item_identity(
+        path, {"title": "Re", "type": "episode", "original_filepath": path})
+    assert ok
+    assert (item["simkl_id"], item["type"], item["season"], item["episode"]) == (2743422, "anime", 1, 13)
+    assert searched == [("Re ZERO, Starting Life in Another World (2016)", 4, 13)]

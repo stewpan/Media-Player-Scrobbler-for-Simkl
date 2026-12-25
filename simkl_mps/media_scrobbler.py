@@ -25,9 +25,10 @@ from simkl_mps.simkl_api import (
     search_file,
     add_to_history,
     search_movie,
-    search_tv
+    search_tv,
+    filename_names_show
 )
-from simkl_mps.season_resolver import resolve_season_entry
+from simkl_mps.season_resolver import resolve_season_entry, title_tokens
 from simkl_mps.backlog_cleaner import BacklogCleaner
 from simkl_mps.rewatch import is_rewatch
 from simkl_mps.watched_library import WatchedLibrary
@@ -555,26 +556,43 @@ class MediaScrobbler:
         return prev_name != curr_name
 
     @staticmethod
-    def _normalize_title_tokens(title):
-        """Lowercase, strip punctuation, and split a title into a set of word tokens."""
-        return set(re.sub(r'[^a-z0-9 ]+', ' ', (title or '').lower()).split())
+    def _parse_episode_code(text):
+        """Return (season, episode) from an explicit SxxEyy code in ``text``, else None."""
+        match = re.search(r'(?<![a-z0-9])S(\d{1,2})[\s._-]*E(\d{1,4})(?!\d)', text or '', re.IGNORECASE)
+        return (int(match.group(1)), int(match.group(2))) if match else None
 
     @classmethod
-    def _titles_roughly_match(cls, expected, candidate):
+    def _is_regular_episode(cls, text):
+        """True if ``text`` (filename, path or title) can't be a movie: it has an SxxEyy code.
+
+        Season 0 is excluded, since TVDB files movies as specials (S00Eyy).
+        """
+        code = cls._parse_episode_code(os.path.basename(text or ''))
+        return code is not None and code[0] > 0
+
+    @staticmethod
+    def _titles_roughly_match(expected, candidate):
         """True if two titles share enough word tokens to be the same work.
 
         Used to reject Simkl file-search results whose title is unrelated to the
         filename. Lenient on purpose (only rejects near-zero overlap) so legitimate
         title variations (punctuation, ':' vs '-', extra words) still pass.
         """
-        a, b = cls._normalize_title_tokens(expected), cls._normalize_title_tokens(candidate)
+        a, b = title_tokens(expected), title_tokens(candidate)
         if not a or not b:
             return True  # can't compare -> don't reject
-        overlap = len(a & b) / min(len(a), len(b))
-        return overlap >= 0.34
+        shorter, longer = sorted((a, b), key=len)
+        if len(shorter) == 1 and len(longer) > 2 and len(next(iter(shorter))) <= 3:
+            # One tiny word says nothing about a long title: the movie "...Re" is not
+            # "Re:ZERO, Starting Life in Another World".
+            return False
+        return len(a & b) / len(shorter) >= 0.34
 
     def _title_from_filename(self, filepath, guessit_info):
         """Best-effort title parsed from the filename, for validating file-search results."""
+        folder, name = os.path.split(filepath)
+        if folder and not filename_names_show(name):
+            return re.sub(r'[\\/]+', ' ', folder)  # "Breaking Bad/Season 01/S01E02.mkv"
         try:
             info = parse_media_title(os.path.basename(filepath))
             if info and info.get('title'):
@@ -583,6 +601,47 @@ class MediaScrobbler:
             pass
         if isinstance(guessit_info, dict) and guessit_info.get('title'):
             return str(guessit_info['title'])
+        return None
+
+    @classmethod
+    def _is_other_version(cls, text, title_with_year, year, is_anime):
+        """Whether an identification with this ``year`` is a different version of the show.
+
+        The year in an episode's filename is the year the show started. That tells "One Piece
+        (1999)" from the 2023 series. Later anime seasons are entries with their own, later year.
+        """
+        code = cls._parse_episode_code(text)
+        wanted = re.search(r'\(((?:19|20)\d{2})\)', title_with_year or '')
+        if code is None or not wanted or not isinstance(year, int) or not year:
+            return False
+        difference = year - int(wanted.group(1))
+        return difference < -1 or (difference > 1 and not (is_anime and code[0] > 1))
+
+    def _file_result_problem(self, result, filepath, guessit_info=None):
+        """Describe why a /search/file result can't be right for this file, or return None."""
+        media_item = (result.get('show') or result.get('movie')) if isinstance(result, dict) else None
+        if not media_item:
+            return None
+        title, year = media_item.get('title', ''), media_item.get('year', 0)
+        if title in ('?', '.') or not title or year == 0:
+            # Simkl doesn't recognize the file, e.g. a brand-new episode
+            return f"a placeholder result (Title='{title}', Year={year})"
+        if not result.get('show') and self._is_regular_episode(filepath):
+            return f"the movie '{title}' for an episode"
+        if result.get('show') and self._parse_episode_code(os.path.basename(filepath)) \
+                and (result.get('episode') or {}).get('episode') is None:
+            # Simkl only recognized a title, often of another version: "One Piece (1999)
+            # S21E1050" comes back as the 2023 series. Adding the filename's numbers to that
+            # would scrobble a wrong episode.
+            return f"only a title '{title}' ({year}), not the episode,"
+        expected_title = self._title_from_filename(filepath, guessit_info)
+        if expected_title and not self._titles_roughly_match(expected_title, title):
+            return f"an unrelated title '{title}' (expected ~'{expected_title}')"
+        ids = media_item.get('ids') or {}
+        is_anime = media_item.get('type') == 'anime' or any(ids.get(k) for k in ('mal', 'anidb', 'anilist'))
+        if self._is_regular_episode(filepath) and self._is_other_version(
+                os.path.basename(filepath), parse_filename_from_path(filepath), year, is_anime):
+            return f"another version of the show, '{title}' ({year}),"
         return None
 
     def _match_is_confident(self, original_input, simkl_type, result_title):
@@ -595,6 +654,8 @@ class MediaScrobbler:
         """
         if simkl_type not in ('movie', 'show'):
             return True
+        if simkl_type == 'movie' and self._is_regular_episode(original_input):
+            return False
         expected = self._title_from_filename(original_input, None) or original_input
         if not expected or not result_title:
             return True  # can't compare -> don't block
@@ -644,7 +705,7 @@ class MediaScrobbler:
 
         # Attempt initial identification
         cache_key = os.path.basename(filepath).lower() if filepath else raw_title.lower()
-        cached_info = self.media_cache.get(cache_key)
+        cached_info = self._get_cached_info(cache_key)
 
         if cached_info and cached_info.get('simkl_id') and not str(cached_info.get('simkl_id')).startswith("temp_"):
             logger.info(f"Found cached Simkl info for '{raw_title}': ID {cached_info['simkl_id']}")
@@ -1055,6 +1116,43 @@ class MediaScrobbler:
             "estimated_duration_seconds": final_estimated_duration
         }
 
+    @classmethod
+    def _cached_info_fits(cls, cache_key, cached_info):
+        """Whether a cached identification can belong to the SxxEyy in its own key.
+
+        Versions before 2.8.8 could cache an episode as a movie, and overwrote one episode's
+        entry with the numbers of the next one played. Such entries must not be reused.
+        """
+        code = cls._parse_episode_code(cache_key)
+        if code is None or not cached_info.get('simkl_id'):
+            return True
+        season, episode = code
+        if cached_info.get('type') == 'movie':
+            return season == 0
+        if cached_info.get('type') == 'anime' and isinstance(cached_info.get('season'), int) and cached_info['season'] > 1:
+            return False  # Simkl numbers every anime entry as season 1; this was a guess
+        if season > 0 and cls._is_other_version(
+                cache_key, cache_key, cached_info.get('year'), cached_info.get('type') == 'anime'):
+            return False
+
+        def matches(display_key, raw_key, wanted):
+            value = cached_info.get(display_key)
+            if value is None:
+                value = cached_info.get(raw_key)
+            return wanted in value if isinstance(value, list) else value == wanted
+
+        return matches('season_display', 'season', season) and matches('episode_display', 'episode', episode)
+
+    def _get_cached_info(self, cache_key):
+        """Look up a cached identification, dropping it when it can't be right for its key."""
+        cached_info = self.media_cache.get(cache_key)
+        if cached_info and not self._cached_info_fits(cache_key, cached_info):
+            logger.warning(f"Discarding cached Simkl info for '{cache_key}': it is for a different title or episode "
+                           f"('{cached_info.get('movie_name')}', ID {cached_info.get('simkl_id')}).")
+            self.media_cache.remove(cache_key)
+            return None
+        return cached_info
+
     def _find_cached_episode(self, show_title, season, episode):
         """
         Find a cached episode entry for the same show+season+episode combination.
@@ -1069,8 +1167,10 @@ class MediaScrobbler:
                 
             # Check if this entry matches our show+season+episode
             cached_title = cache_data.get('movie_name', '')
-            cached_season = cache_data.get('season')
-            cached_episode = cache_data.get('episode')
+            # Compare the numbers from the filename. Simkl's own numbering restarts for every
+            # anime season, so S01E05 and S02E05 can both be stored as season 1, episode 5.
+            cached_season = cache_data.get('season_display', cache_data.get('season'))
+            cached_episode = cache_data.get('episode_display', cache_data.get('episode'))
             cached_simkl_id = cache_data.get('simkl_id')
             
             # Must have a valid Simkl ID and match show+season+episode
@@ -1078,7 +1178,8 @@ class MediaScrobbler:
                 not str(cached_simkl_id).startswith("temp_") and
                 cached_season == season and 
                 cached_episode == episode and
-                cached_title.lower() == show_title_lower):
+                cached_title.lower() == show_title_lower and
+                self._cached_info_fits(cache_key, cache_data)):
                 return cache_data
                 
         return None    
@@ -1094,7 +1195,7 @@ class MediaScrobbler:
             return
 
         cache_key = os.path.basename(filepath).lower()
-        cached_info = self.media_cache.get(cache_key)
+        cached_info = self._get_cached_info(cache_key)
 
         if cached_info and cached_info.get('simkl_id') and not str(cached_info.get('simkl_id')).startswith("temp_"):
             logger.info(f"Using cached Simkl info for file '{cache_key}': ID {cached_info['simkl_id']}")
@@ -1147,47 +1248,17 @@ class MediaScrobbler:
             logger.info(f"Querying Simkl API with file: '{filepath}' (attempt {retry_attempt}/{max_retries})")
             result = search_file(filepath, self.client_id)
 
-            # Check for invalid/placeholder Simkl detection (e.g. Title='?', '.'
-            # or Year=0). This happens for brand-new episodes Simkl's file
-            # recognition doesn't know yet, and the response is deterministic —
-            # retrying the same file search won't help. Fall back to a title
-            # search (which goes through the season resolver) instead.
-            if result:
-                media_item = result.get('show') or result.get('movie')
-                if media_item:
-                    title = media_item.get('title', '')
-                    year = media_item.get('year', 0)
-                    if title in ('?', '.') or not title or year == 0:
-                        logger.warning(
-                            f"Simkl file search returned a placeholder result for "
-                            f"'{os.path.basename(filepath)}' (Title='{title}', Year={year}). "
-                            f"Falling back to title search."
-                        )
-                        if self.currently_tracking:
-                            self._identify_movie(self.currently_tracking)
-                        else:
-                            self._store_guessit_fallback_data(filepath, guessit_info, cache_key)
-                        return  # Do not track or cache placeholder entries
-
-            # Guard against Simkl /search/file mapping a file to a completely
-            # unrelated title (it occasionally returns the wrong show/movie).
-            # Verify the result is consistent with the title parsed from the
-            # filename before accepting it; otherwise fall back to title search.
-            if result:
-                media_item = result.get('show') or result.get('movie')
-                result_title = media_item.get('title', '') if media_item else ''
-                expected_title = self._title_from_filename(filepath, guessit_info)
-                if result_title and expected_title and not self._titles_roughly_match(expected_title, result_title):
-                    logger.warning(
-                        f"Simkl file search returned '{result_title}' for "
-                        f"'{os.path.basename(filepath)}' (expected ~'{expected_title}'). "
-                        f"Rejecting mismatch and falling back to title search."
-                    )
-                    if self.currently_tracking:
-                        self._identify_movie(self.currently_tracking)
-                    else:
-                        self._store_guessit_fallback_data(filepath, guessit_info, cache_key)
-                    return
+            problem = self._file_result_problem(result, filepath, guessit_info)
+            if problem:
+                # The response is deterministic, so retrying the same file search won't help.
+                # A title search goes through the season resolver instead.
+                logger.warning(f"Simkl file search returned {problem} for '{os.path.basename(filepath)}'. "
+                               f"Falling back to title search.")
+                if self.currently_tracking:
+                    self._identify_movie(self.currently_tracking)
+                else:
+                    self._store_guessit_fallback_data(filepath, guessit_info, cache_key)
+                return
 
             # Existing logic for processing valid results
             if result:
@@ -1496,6 +1567,36 @@ class MediaScrobbler:
         self._send_notification(f"{media_label} Identified", display_text, online_only=True)
         self._clear_backlog_entry_if_temp_identified()
 
+    @staticmethod
+    def _split_episode_title(title):
+        """Split "Show S01E02" into (has_notation, "Show", 1, 2); missing numbers are None."""
+        notation = re.search(
+            r'\bS(?P<s1>\d{1,2})[\s._-]*E(?P<e1>\d{1,4})(?!\d)'  # S01E01, s01.e01, S01E01E02
+            r'|\bS(?P<s2>\d{1,2})\b'                         # S01 alone
+            r'|\bE(?P<e2>\d{1,3})\b'                         # E01 alone
+            r'|\b(?P<s3>\d{1,2})x(?P<e3>\d{1,3})\b',         # 1x01
+            title, re.IGNORECASE,
+        )
+        if not notation:
+            return False, title, None, None
+        season, episode = (
+            next((int(v) for k, v in notation.groupdict().items() if k.startswith(kind) and v is not None), None)
+            for kind in 'se'
+        )
+        return True, title[:notation.start()].strip(' .-_'), season, episode
+
+    def _resolve_episode(self, show_title, season, episode):
+        """Find the Simkl entry holding an episode, trying anime first and then TV shows."""
+        season = 1 if season is None else season
+        episode = 1 if episode is None else episode
+        for media_type in ("anime", "show"):
+            resolved = resolve_season_entry(
+                show_title, season, episode, self.client_id, self.access_token, media_type=media_type
+            )
+            if resolved:
+                return resolved
+        return None
+
     def _identify_movie(self, title_to_search):
         """
         Identifies a movie using Simkl /search/movie.
@@ -1511,7 +1612,7 @@ class MediaScrobbler:
             return
 
         cache_key = title_to_search.lower() # Use raw title for this initial cache lookup
-        cached_info = self.media_cache.get(cache_key)
+        cached_info = self._get_cached_info(cache_key)
         if cached_info and cached_info.get('simkl_id') and not str(cached_info.get('simkl_id')).startswith("temp_"):
             logger.info(f"Using cached Simkl info for movie title '{title_to_search}': ID {cached_info['simkl_id']}")
             self._apply_cached_info_to_state(cached_info)
@@ -1542,83 +1643,18 @@ class MediaScrobbler:
                     )
             return
 
-        # Check if the title contains episode notation (e.g. S01E01, S01, E01).
-        # If so, this is almost certainly a TV show — search /search/tv first and
-        # only fall back to /search/movie if nothing is found.
-        _episode_notation_re = re.compile(
-            r'\bS\d{1,2}E\d{1,3}\b'      # S01E01
-            r'|\bS\d{1,2}\b'              # S01 alone
-            r'|\bE\d{1,3}\b'              # E01 alone
-            r'|\b\d{1,2}[xX]\d{1,3}\b',  # 1x01
-            re.IGNORECASE
-        )
-        has_episode_notation = bool(_episode_notation_re.search(title_to_search))
+        # Episode notation means this is almost certainly a TV show: resolve it as one, and
+        # only consider movies if the notation is incomplete (e.g. just "S01").
+        has_episode_notation, clean_show_title, season_num, episode_num = self._split_episode_title(title_to_search)
+        if season_num is None and isinstance(self._season_guess_from_filename, int):
+            season_num = self._season_guess_from_filename
+        if episode_num is None and isinstance(self._episode_guess_from_filename, int):
+            episode_num = self._episode_guess_from_filename
 
-        # Strip episode/season codes to get a clean show title for the TV search
-        _strip_re = re.compile(
-            r'\s*S\d{1,2}E\d{1,3}.*'
-            r'|\s*S\d{1,2}\b.*'
-            r'|\s*E\d{1,3}\b.*'
-            r'|\s*\d{1,2}[xX]\d{1,3}.*',
-            re.IGNORECASE
-        )
-        clean_show_title = _strip_re.sub('', title_to_search).strip() if has_episode_notation else title_to_search
-
-        # Extract season and episode numbers
-        season_num = None
-        season_match = re.search(r'\bS(\d{1,2})\b|\bS(\d{1,2})E\d{1,3}\b|\b(\d{1,2})[xX]\d{1,3}\b', title_to_search, re.IGNORECASE)
-        if season_match:
-            season_num_str = next((g for g in season_match.groups() if g is not None), None)
-            if season_num_str:
-                try:
-                    season_num = int(season_num_str)
-                except ValueError:
-                    pass
-        if season_num is None and self._season_guess_from_filename is not None:
-            try:
-                season_num = int(self._season_guess_from_filename)
-            except ValueError:
-                pass
-
-        episode_num = None
-        episode_match = re.search(r'\b(?:S\d{1,2})?E(\d{1,3})\b|\b\d{1,2}[xX](\d{1,3})\b', title_to_search, re.IGNORECASE)
-        if episode_match:
-            episode_num_str = next((g for g in episode_match.groups() if g is not None), None)
-            if episode_num_str:
-                try:
-                    episode_num = int(episode_num_str)
-                except ValueError:
-                    pass
-        if episode_num is None and self._episode_guess_from_filename is not None:
-            try:
-                episode_num = int(self._episode_guess_from_filename)
-            except ValueError:
-                pass
-
-        logger.info(f"Attempting Simkl {'TV show' if has_episode_notation else 'movie'} search for: '{clean_show_title}' (Season: {season_num if season_num else 'N/A'}, Episode: {episode_num if episode_num else 'N/A'})")
+        logger.info(f"Attempting Simkl {'TV show' if has_episode_notation else 'movie'} search for: '{clean_show_title}' (Season: {'N/A' if season_num is None else season_num}, Episode: {'N/A' if episode_num is None else episode_num})")
         try:
             if has_episode_notation:
-                # Episode notation present — resolve using SeasonResolver
-                # Try anime search first
-                resolved = resolve_season_entry(
-                    clean_show_title, 
-                    season_num or 1, 
-                    episode_num or 1, 
-                    self.client_id, 
-                    self.access_token, 
-                    media_type="anime"
-                )
-                if not resolved:
-                    # Fall back to show/TV search next
-                    resolved = resolve_season_entry(
-                        clean_show_title, 
-                        season_num or 1, 
-                        episode_num or 1, 
-                        self.client_id, 
-                        self.access_token, 
-                        media_type="show"
-                    )
-
+                resolved = self._resolve_episode(clean_show_title, season_num, episode_num)
                 if resolved:
                     # The raw search item may carry Simkl's endpoint type ('tv')
                     # rather than the media type — the resolver knows which
@@ -1627,15 +1663,26 @@ class MediaScrobbler:
                     if resolved.get("type"):
                         raw_item["type"] = resolved["type"]
                     results = {"show": raw_item}
-                    # Title search has no per-episode payload from the API, so
-                    # pass the S/E parsed from the title as explicit hints.
+                    # Title search has no per-episode payload from the API, so pass the
+                    # S/E as hints, in Simkl's numbering (S02E22 -> part 2, episode 10).
                     self._process_simkl_search_result(
                         results, title_to_search, cache_key,
                         f"simkl_search_resolver_{resolved['type']}",
-                        season_hint=season_num, episode_hint=episode_num,
+                        season_hint=resolved.get("season", season_num),
+                        episode_hint=resolved.get("episode", episode_num),
                     )
                     return
                 
+                if self._is_regular_episode(title_to_search):
+                    logger.warning(f"No Simkl entry found for episode '{title_to_search}'. Not scrobbling it.")
+                    self._send_throttled_notification(
+                        f"noepisode_{cache_key}",
+                        "Couldn't identify reliably",
+                        f"'{title_to_search}' could not be matched to a Simkl episode — not scrobbled.",
+                        throttle_minutes=60,
+                    )
+                    return
+
                 # No TV show found — fall back to movie search with original title
                 logger.info(f"No TV show/anime match for '{clean_show_title}', falling back to movie search.")
                 results = search_movie(title_to_search, self.client_id, self.access_token, file_path=self.current_filepath)
@@ -1878,7 +1925,7 @@ class MediaScrobbler:
     def _resolve_missing_season_episode(self, cache_key):
         """Tries to find missing S/E from cache or filename for currently tracked item."""
         # Check cache first
-        cached_info = self.media_cache.get(cache_key)
+        cached_info = self._get_cached_info(cache_key)
         if cached_info:
             if self.season is None and 'season' in cached_info: self.season = cached_info['season']
             if self.episode is None and 'episode' in cached_info: self.episode = cached_info['episode']
@@ -2028,7 +2075,7 @@ class MediaScrobbler:
         # 1. Try to get from media_cache first (should be freshest after backlog processing updates it)
         if cache_key_for_details:
             cached_full_info = self.media_cache.get(cache_key_for_details)
-            if cached_full_info:
+            if cached_full_info and str(cached_full_info.get('simkl_id')) == str(simkl_id):
                 if '_api_full_details' in cached_full_info and cached_full_info['_api_full_details']:
                     details_source = "media_cache_api_full_details"
                     current_details = cached_full_info['_api_full_details']
@@ -2453,6 +2500,23 @@ class MediaScrobbler:
         except Exception as e:
             return False, item_data, f"API search failed: {e}"
 
+        searched_as_file = original_filepath or search_term_title
+        problem = self._file_result_problem(api_search_result, searched_as_file) if self._is_regular_episode(searched_as_file) else None
+        if problem:
+            logger.warning(f"[Backlog Resolve] Simkl returned {problem} for '{search_term_title}'. Trying a title search.")
+            api_search_result = None
+
+        if not api_search_result and self._is_regular_episode(searched_as_file):
+            # Same title (including the year) as live playback would use
+            playback_title = parse_filename_from_path(original_filepath) if original_filepath else search_term_title
+            _, show_title, season, episode = self._split_episode_title(playback_title or search_term_title)
+            resolved = self._resolve_episode(show_title, season, episode) if episode is not None else None
+            if resolved:
+                api_search_result = {
+                    'show': {**resolved['raw_result'], 'type': resolved['type']},
+                    'episode': {'season': resolved['season'], 'episode': resolved['episode']},
+                }
+
         if not api_search_result:
             return False, item_data, "Simkl API search yielded no results."
 
@@ -2667,7 +2731,15 @@ class MediaScrobbler:
             new_data_to_cache["duration_seconds"] = duration_seconds_to_cache
 
         # --- Simkl ID based consolidation and merging ---
-        existing_key_for_id, existing_info = self.media_cache.get_by_simkl_id(simkl_id)
+        # An episode only ever updates its own entry. All episodes of a show share one Simkl ID,
+        # so merging on ID alone would overwrite another episode's season/episode numbers.
+        existing_key_for_id, existing_info = cache_key_to_use, self.media_cache.get(cache_key_to_use)
+        if not existing_info or str(existing_info.get('simkl_id')) != str(simkl_id):
+            existing_key_for_id, existing_info = None, None
+            if 'episode' not in new_data_to_cache:
+                existing_key_for_id, existing_info = self.media_cache.get_by_simkl_id(simkl_id)
+        if existing_info and 'episode' not in new_data_to_cache:
+            new_data_to_cache.pop('season', None)  # show-level data; keep the entry's own numbers
 
         if existing_info: # An entry with this simkl_id already exists
             logger.info(f"Simkl ID {simkl_id} ('{display_name or existing_info.get('movie_name')}') already cached under key '{existing_key_for_id}'. Merging new data.")

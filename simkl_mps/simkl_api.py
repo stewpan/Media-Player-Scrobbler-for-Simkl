@@ -4,6 +4,7 @@ Handles interactions with the Simkl API.
 Provides functions for searching movies, marking them as watched,
 retrieving details, and handling the OAuth device authentication flow.
 """
+import re
 import requests
 import time
 import logging
@@ -283,6 +284,30 @@ def search_tv(title, client_id, access_token):
     return None
 
 
+_EPISODE_CODE_RE = re.compile(r'(?<![a-z0-9])S\d{1,2}[\s._-]*E\d{1,4}', re.IGNORECASE)
+
+
+def filename_names_show(name):
+    """Whether an episode's filename says which show it is, unlike "S01E02 - Pilot.mkv"."""
+    code = _EPISODE_CODE_RE.search(name)
+    if not code:
+        return True
+    before_code = re.sub(r'\[[^\]]*\]', '', name[:code.start()])  # ignore [release group] tags
+    return bool(re.search(r'[^\W_]', before_code))
+
+
+def _file_search_query(file_path):
+    """Return what to send to /search/file for a media file.
+
+    Folder names mislead Simkl's matcher: with a path in front, an episode of Re:ZERO comes
+    back as the movie "...Re" and split-season episodes come back unrecognized, while the bare
+    filename is matched correctly. So folders are only sent when the filename alone doesn't
+    say which show it is (e.g. "Season 01/S01E02.mkv").
+    """
+    name = re.split(r'[\\/]', file_path)[-1]
+    return name if _EPISODE_CODE_RE.search(name) and filename_names_show(name) else file_path
+
+
 def search_file(file_path, client_id, part=None):
     """
     Searches for movies, shows, anime, or episodes based on a file path using the Simkl /search/file endpoint.
@@ -311,7 +336,7 @@ def search_file(file_path, client_id, part=None):
         'User-Agent': USER_AGENT
     }
     
-    data = {'file': file_path}
+    data = {'file': _file_search_query(file_path)}
     if part is not None:
         data['part'] = part
 
