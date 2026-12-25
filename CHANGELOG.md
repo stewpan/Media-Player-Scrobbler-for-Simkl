@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.8] - 2026-12-25
+
+### Fixed
+- **Episodes are no longer scrobbled as an unrelated movie.** Simkl's file search was given the
+  full path, and folder names mislead it: a *Re:ZERO* `S04E13` file came back as the movie
+  *"...Re"*. Only the filename is sent now, unless it doesn't name the show (e.g.
+  `Season 01/S01E02.mkv`). As a safety net, a movie result for a file with an `SxxEyy` code is
+  rejected, also for offline items synced later, and one tiny shared word no longer counts as a
+  title match.
+- **Seasons that Simkl splits into parts resolve to the right part.** *Mushoku Tensei* `S02E22`
+  now scrobbles as episode 10 of Season 2 Part 2 instead of a non-existent episode 22 of Part 1.
+  The season resolver requested the wrong endpoint, so its episode check had never passed and
+  every result was an unverified guess. It now uses the TVDB numbering in Simkl's episode lists.
+- **The season resolver no longer guesses.** Search results for a different show are ignored
+  (*The Bear* could resolve to the anime *Kuma Kuma Kuma Bear*), and an episode that no Simkl
+  entry contains is not scrobbled; you get a notification instead.
+- **Opening another episode no longer changes the cached one.** All episodes of a show shared one
+  cache entry, so replaying an earlier file could scrobble a different episode number.
+- **Specials (`S00Eyy`) are no longer looked up as season 1.**
+
+Wrong entries in the local caches are ignored and replaced when the file is played again. Entries
+already in the watch history are not changed.
+
 ## [2.8.7] - 2026-07-05
 
 ### Fixed

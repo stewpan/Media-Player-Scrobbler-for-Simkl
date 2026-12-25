@@ -11,7 +11,7 @@ This document captures the repository's context, architecture, architectural dec
 
 ## 🛠️ Session Progress & Bugs Resolved
 
-In this session, we investigated and successfully resolved three major bugs and wrote robust tests for the affected areas (all 27 unit and integration tests are passing).
+In this session, we investigated and successfully resolved three major bugs and wrote robust tests for the affected areas (run the test suite for the current count).
 
 ### 1. Duplicate Process Instances
 * **Problem:** Hangups during process lifecycle led to multiple instances of the app running simultaneously because existing instances were not properly killed on startup/exit.
@@ -40,12 +40,17 @@ We introduced `simkl_mps/season_resolver.py` to isolate the resolution logic fro
 2. **Filtering and Scoring (`title_matches_season`):**
    * Employs robust regex patterns to rank candidates. Matches season labels like `"Season 3"`, `"3rd Season"`, `"S3"`, `"Part 3"`, `"Cour 3"`, and Roman Numeral `"III"`.
    * Adds `+100` score on explicit matches, downranks other explicitly declared seasons (by `-80`) if searching for a different season, and awards `+10` for clean title similarity.
-3. **Episode Verification (`verify_episode_exists`):**
-   * Calls `/anime/{id}/episodes` (or `/tv/{id}/episodes`) to verify that the target episode (e.g., `4` in S03E04) actually exists under that candidate ID's episode mapping. It automatically skips any candidates where the episode isn't mapped, moving to the next best match.
+3. **Episode Lookup (`locate_episode`):**
+   * Fetches `/anime/episodes/{id}` (or `/tv/episodes/{id}`). Beware: `/anime/{id}/episodes` looks similar but returns the show's details, not its episodes.
+   * Each anime episode carries its TVDB `season`/`episode`, which is the numbering filenames use. That maps `S02E22` to the right entry *and* to its own number there (part 2, episode 10), also when Simkl splits a season into parts.
+   * If no entry contains the episode, the resolver returns `None`. A missing scrobble is better than a wrong one.
 4. **Caching (`_resolver_cache`):**
-   * Implemented an in-memory resolver cache mapped by `(title.lower(), season, media_type)` to avoid making redundant, heavy search and episode-fetch API calls over the same session.
-5. **Simkl Season Payload Override (`_build_add_to_history_payload`):**
-   * Standalone season-specific entries on Simkl catalog their episodes under `Season 1`. Therefore, when we scrobble using a season-specific `simkl_id`, the payload's season number is overridden to `1` (or relative season number), ensuring the scrobble successfully maps and marks the correct episode complete.
+   * Keyed by `(title.lower(), season, episode, media_type)` and persisted to `season_resolver_cache.json`. Only verified results are stored. Bump `_CACHE_VERSION` when old entries must not be reused.
+5. **Simkl Numbering:**
+   * Resolver results hold `season`/`episode` in Simkl's numbering (anime entries always count from season 1). That is what gets scrobbled; `display_season`/`display_episode` keep the numbers from the filename.
+   * `_build_add_to_history_payload` still overrides the season to `1` for season-specific titles, for identifications that carry the filename's numbering.
+6. **File Search Input (`simkl_api._file_search_query`):**
+   * Only the filename is sent to `/search/file`. With folders in front, Simkl returns placeholders or unrelated movies for files it otherwise recognizes.
 
 ---
 
@@ -58,7 +63,7 @@ The season resolver is fully verified via unit and integration tests.
   * `test_title_matches_season`: Unit tests explicit/roman/ordinal matching logic.
   * `test_resolve_season_entry_exact_match`: Asserts ranking and selecting of season-specific search results.
   * `test_resolve_season_entry_no_match_found`: Verifies graceful failure/null propagation.
-  * `test_verify_episode_exists_success` / `test_verify_episode_exists_empty`: Asserts episode validation on Simkl's episode lists.
+  * `test_locate_episode_*` / `test_split_season_resolves_to_the_right_part`: Asserts episode lookup and numbering on Simkl's episode lists.
   * `test_resolve_season_entry_verification_filtering`: Asserts that resolver skips candidates with incomplete episode mappings and picks the next valid candidate.
   * `test_jujutsu_kaisen_s03e04_integration_end_to_end`: Simulates the primary failure case, resolving the file and asserting that the scrobbler chooses the correct Season 3 `simkl_id` (`3333`) and triggers the search resolver.
 * **`tests/test_tv_search_fallback.py`**:
